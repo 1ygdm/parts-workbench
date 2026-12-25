@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "parts_workbench"
+version = "1.3.1"
+name = "零件工作台 Parts Workbench"
+tagline = "零件库、布尔库与集合实例装配工作流"
+maintainer = "一根呆猫"
+type = "add-on"
+tags = ["Modeling", "User Interface"]
+blender_version_min = "5.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Stores generated part thumbnails in the user cache"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "/.git/",
+  "/*.zip",
+  "/tests/",
+  "/*.md",
+]

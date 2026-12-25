@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to Parts Workbench are documented here.
+Versioning follows Semantic Versioning; the extension manifest and `__version__` always carry the same version.
+
+## 1.3.1 (2026-12-25)
+
+### Fixed
+
+- Fixed Blender not actually returning to Object Mode after leaving Sculpt, Vertex Paint, Weight Paint or Texture Paint. The previous mode normalization missed `PAINT_VERTEX`, `PAINT_WEIGHT` and `PAINT_TEXTURE`, which also caused later mirror operations to fail with “无法烘焙镜像变换”.
+- Fixed mirroring when the top-level `零件库` or `布尔库` collection had its viewport visibility turned off. Mirror now temporarily reveals the required collection path while baking, then restores the original visibility.
+- Hardened mirror preparation to force Object Mode, select a suitable active object, use a protected operator context and retain reflected transforms if Blender still cancels scale baking.
+- Mode detection now prefers the object's real mode and is aligned with Blender's paint-mode identifiers.
+
+### Added
+
+- Complete mode menu:
+  - Mesh: Object, Edit, Sculpt, Vertex Paint, Weight Paint, Texture Paint.
+  - Armature: Object, Edit, Pose.
+  - Other object types show only the modes Blender supports; with no active object the standard modes remain visible but disabled.
+- Dedicated mode icons and accurate checked-state display for the new modes.
+- Brush asset shelf avoidance now also applies in Vertex Paint and Texture Paint.
+
+## 1.3.0
+
+### Added
+
+- Part cards now have a **生成镜像零件 / Generate Mirrored Part** context submenu with X, Y and Z axes. Mirrored parts are independent definitions, preserve parent hierarchies and Boolean helper collections, remap manual Boolean modifier references, and regenerate their own thumbnails.
+- The editor toolbar now automatically moves above Blender's brush asset shelf (Sculpt and paint modes), and restores its position afterwards.
+
+### Fixed
+
+- Fixed card-list scrolling direction and automatic scrolling to newly created, duplicated or mirrored cards.
+- Fixed world-position drift for child objects when duplicating parts with parent hierarchies.
+- Maintainer metadata changed to **一根呆猫**.
+
+## 1.2.0
+
+### Added
+
+- New workspace layout with two side-by-side 3D viewports, a Timeline below them, an Outliner on the right and a Properties editor below the Outliner.
+- Native-style mode dropdown in the part editor toolbar.
+- **＋ 布尔物体** toolbar menu and top-level `布尔库`, with one per-part `布尔·<零件名>` helper collection.
+- Boolean helper objects are shown and edited together with their owning part, while assembly instances still contain only the part collection.
+- Manual Boolean modifier workflow (the extension does not add modifiers automatically).
+
+### Removed
+
+- Removed the old toolbar `修改器` and `…` buttons; modifiers are now managed in the native Properties editor.
+
+## 1.1.0 and earlier
+
+Initial part-assembly workflow: part definitions as collections, collection-instance assembly in the main view, card drag-and-drop, Local View part editing, hover highlighting, thumbnail caching, rename/duplicate/delete, and the assembly/definition separation used as the foundation for later versions.
