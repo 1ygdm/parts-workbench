@@ -423,6 +423,9 @@ def draw_icon(name, cx, cy, size, color, width=1.5):
     elif name == "arrow_down":
         draw_line(cx - 0.22 * s, cy + 0.12 * s, cx, cy - 0.12 * s, color, w)
         draw_line(cx + 0.22 * s, cy + 0.12 * s, cx, cy - 0.12 * s, color, w)
+    elif name == "arrow_up":
+        draw_line(cx - 0.22 * s, cy - 0.12 * s, cx, cy + 0.12 * s, color, w)
+        draw_line(cx + 0.22 * s, cy - 0.12 * s, cx, cy + 0.12 * s, color, w)
     elif name == "chevron_right":
         draw_line(cx - 0.12 * s, cy + 0.24 * s, cx + 0.14 * s, cy, color, w)
         draw_line(cx - 0.12 * s, cy - 0.24 * s, cx + 0.14 * s, cy, color, w)

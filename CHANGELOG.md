@@ -3,6 +3,25 @@
 All notable changes to Parts Workbench are documented here.
 Versioning follows Semantic Versioning; the extension manifest and `__version__` always carry the same version.
 
+## 1.4.0 (2026-12-26)
+
+### Added
+
+- **Placement modes** for every part:
+  - ordered list of pure rotations around the part origin, persisted in the `.blend`; the first entry is the default rotation for newly dragged instances;
+  - a dedicated **摆放: <current mode>** control above the part-editor toolbar, with a menu to switch modes, add a mode (copying the current rotation), rename, move up/down and delete; the first entry is marked as the drag default;
+  - switching modes physically rotates the part definition for editing, while all placed instances keep their world transforms (their empty transforms are counter-rotated);
+  - **旋转当前模式** selects all part root objects (including Boolean helpers) and invokes Blender's native Rotate with the pivot fixed at the part origin; whole-part rotations around the origin are automatically recorded into the active mode;
+  - modes persist across saving and reopening; files are written with the base orientation and the active mode is reapplied on activation;
+  - duplicated parts keep all modes; mirrored parts reflect mode rotations; old files automatically gain a unit-rotation “默认” mode;
+  - scene schema raised from 3 to 4.
+- New example `examples/PartsWorkbench_Placement.blend`: a slanted-top part with a “默认” mode and a “顶面朝上” mode that makes the top flat; the placed instance stays in the default orientation.
+
+### Notes
+
+- Part card thumbnails still render the part's base orientation; placement modes affect edited orientation and the default rotation of new instances.
+- Due to the persistent custom modal overlay, the inline Adjust Last Operation panel after `Shift+A` remains hidden; press **F9** for Blender's native operator panel.
+
 ## 1.3.1 (2026-12-25)
 
 ### Fixed

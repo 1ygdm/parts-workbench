@@ -22,7 +22,7 @@ import bpy
 import gpu
 from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Matrix, Quaternion, Vector
 
 from . import core, gfx, thumbnails
 
@@ -107,6 +107,19 @@ class Runtime:
         self.loading = False
         self.watch_token = 0
         self.watch_workspace_ptr = None
+        # Placement-mode runtime: the source definition carries the active
+        # mode rotation while editing; instances are counter-rotated so their
+        # world transforms stay fixed.
+        self.placement_part_id = ""
+        self.placement_mode_id = ""
+        self.placement_rotation = None
+        self.placement_scene = None
+        self.placement_snapshot = {}
+        self.placement_saving = False
+        self.placement_restore_pending = False
+        self.placement_native_rotate_pending = False
+        self.placement_poll_token = 0
+        self.placement_save_serial = 0
 
 
 runtime = Runtime()
@@ -1095,6 +1108,446 @@ def after_boolean_added(part, obj=None):
     tag_redraw()
 
 
+# ---------------------------------------------------------------------------
+# Placement modes
+# ---------------------------------------------------------------------------
+
+def _placement_identity_quaternion():
+    return Quaternion((1.0, 0.0, 0.0, 0.0))
+
+
+def _placement_reset_runtime():
+    runtime.placement_part_id = ""
+    runtime.placement_mode_id = ""
+    runtime.placement_rotation = None
+    runtime.placement_scene = None
+    runtime.placement_snapshot = {}
+    runtime.placement_saving = False
+    runtime.placement_restore_pending = False
+    runtime.placement_native_rotate_pending = False
+
+
+def _placement_matrix_close(a, b, tol=1e-4):
+    try:
+        for i in range(4):
+            for j in range(4):
+                av = float(a[i][j])
+                bv = float(b[i][j])
+                if abs(av - bv) > tol * max(1.0, abs(av), abs(bv)):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _placement_is_pure_rotation(delta):
+    """True for a rotation around the library origin, with no translation/scale."""
+    try:
+        if delta.to_translation().length > 1e-4:
+            return False
+        rot = delta.to_3x3()
+        if abs(float(rot.determinant()) - 1.0) > 1e-3:
+            return False
+        ortho = rot.transposed() @ rot
+        for i in range(3):
+            for j in range(3):
+                expected = 1.0 if i == j else 0.0
+                if abs(float(ortho[i][j]) - expected) > 1e-3:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _placement_snapshot(scene, part):
+    roots = core.placement_edit_roots(scene, part, include_bool=True)
+    snapshot = {}
+    for obj in roots:
+        try:
+            snapshot[obj] = obj.matrix_world.copy()
+        except Exception:
+            continue
+    return snapshot
+
+
+def _placement_reset_snapshot(scene, part):
+    runtime.placement_snapshot = _placement_snapshot(scene, part)
+
+
+def _placement_enter_edit(scene, part):
+    """Apply the active placement mode while a part is being edited."""
+    if scene is None or part is None:
+        return False
+    pid = core.part_id(part)
+    if runtime.placement_part_id == pid and runtime.placement_rotation is not None:
+        runtime.placement_scene = scene
+        _placement_reset_snapshot(scene, part)
+        return True
+    if runtime.placement_part_id and runtime.placement_rotation is not None:
+        old_scene = runtime.placement_scene or scene
+        old_part = core.get_part(old_scene, runtime.placement_part_id)
+        if old_part is not None:
+            _placement_restore_base(old_scene, old_part)
+        else:
+            _placement_reset_runtime()
+    mode = core.active_placement_mode(part)
+    if mode is None:
+        return False
+    quat = core.active_placement_quaternion(part)
+    core.apply_placement_rotation(scene, part, quat, compensate_instances=True, include_bool=True)
+    runtime.placement_part_id = pid
+    runtime.placement_mode_id = mode["id"]
+    runtime.placement_rotation = quat
+    runtime.placement_scene = scene
+    _placement_reset_snapshot(scene, part)
+    return True
+
+
+def _placement_capture_global(scene, part):
+    """Capture a whole-part rotation as the active placement mode's rotation.
+
+    Selecting every part root (and root Boolean helper) and rotating them with
+    Blender's Rotate tool in Object Mode updates the active placement mode.
+    Instance empties are counter-rotated immediately so already placed parts
+    stay visually fixed while the part definition is being inspected.
+    """
+    if scene is None or part is None:
+        return False
+    if runtime.placement_saving or runtime.placement_part_id != core.part_id(part):
+        return False
+    if runtime.placement_rotation is None:
+        return False
+    if core.get_mode(scene) != core.MODE_EDIT:
+        return False
+    roots = core.placement_edit_roots(scene, part, include_bool=True)
+    snapshot = runtime.placement_snapshot
+    if set(snapshot.keys()) != set(roots):
+        runtime.placement_snapshot = _placement_snapshot(scene, part)
+        return False
+    if not roots:
+        return False
+    current = {}
+    changed = 0
+    deltas = []
+    for obj in roots:
+        try:
+            cur = obj.matrix_world.copy()
+        except Exception:
+            continue
+        current[obj] = cur
+        prev = snapshot.get(obj)
+        if prev is None:
+            continue
+        if not _placement_matrix_close(cur, prev):
+            changed += 1
+            try:
+                deltas.append(cur @ prev.inverted_safe())
+            except Exception:
+                continue
+    if changed == 0:
+        return False
+    if changed != len(roots) or len(current) != len(roots) or len(deltas) != len(roots):
+        runtime.placement_snapshot = current
+        return False
+    first = deltas[0]
+    if not all(_placement_matrix_close(first, delta, tol=2e-4) for delta in deltas[1:]):
+        runtime.placement_snapshot = current
+        return False
+    if not _placement_is_pure_rotation(first):
+        runtime.placement_snapshot = current
+        return False
+    mode_id = runtime.placement_mode_id
+    if core.get_placement_mode(part, mode_id) is None:
+        active = core.active_placement_mode(part)
+        if active is None:
+            runtime.placement_snapshot = current
+            return False
+        mode_id = active["id"]
+        runtime.placement_mode_id = mode_id
+    delta_q = first.to_quaternion()
+    if abs(float(delta_q.w)) >= 1.0 - 1e-12:
+        runtime.placement_snapshot = current
+        return False
+    new_q = (delta_q @ runtime.placement_rotation).normalized()
+    try:
+        core.set_placement_rotation(part, mode_id, new_q)
+    except Exception as exc:
+        _log_exception("capture_placement_rotation", exc)
+        runtime.placement_snapshot = current
+        return False
+    core.compensate_part_instances(scene, part, delta_q)
+    runtime.placement_rotation = new_q
+    runtime.placement_snapshot = current
+    tag_redraw()
+    return True
+
+
+def _placement_restore_base(scene, part):
+    """Restore the base (mode-less) orientation before leaving part edit."""
+    if scene is None or part is None:
+        if runtime.placement_part_id:
+            _placement_reset_runtime()
+        return False
+    pid = core.part_id(part)
+    if runtime.placement_part_id != pid or runtime.placement_rotation is None:
+        if runtime.placement_part_id == pid:
+            _placement_reset_runtime()
+        return False
+    _placement_capture_global(scene, part)
+    quat = runtime.placement_rotation
+    if quat is not None:
+        core.apply_placement_rotation(
+            scene, part, quat.inverted(), compensate_instances=True, include_bool=True,
+        )
+    _placement_reset_runtime()
+    return True
+
+
+def _placement_refresh_view(window, scene, roles, part):
+    try:
+        if roles is not None and _view_is_local(roles["browser"]):
+            _frame_all_in_edit(window, roles["browser"], part)
+    except Exception as exc:
+        _log_exception("placement_refresh_view", exc)
+
+
+def _placement_set_mode(window, part, mode_id):
+    scene = _get_scene(window) if window is not None else None
+    roles = _roles_for_window(window) if window is not None else None
+    if scene is None or roles is None or part is None:
+        return False
+    target = core.get_placement_mode(part, mode_id)
+    if target is None:
+        toast("找不到这个摆放模式", warn=True)
+        return False
+    browser = roles["browser"]
+    try:
+        if not _switch_to_object_mode(window, browser):
+            toast("无法切换到物体模式", warn=True)
+            return False
+    except Exception:
+        pass
+    _placement_capture_global(scene, part)
+    if runtime.placement_part_id != core.part_id(part) or runtime.placement_rotation is None:
+        _placement_enter_edit(scene, part)
+    old_q = runtime.placement_rotation or core.active_placement_quaternion(part)
+    new_q = core._coerce_rotation(target.get("rotation"))
+    delta = new_q @ old_q.inverted()
+    core.apply_placement_rotation(scene, part, delta, compensate_instances=True, include_bool=True)
+    core.set_active_placement_mode(part, target["id"])
+    runtime.placement_mode_id = target["id"]
+    runtime.placement_rotation = new_q
+    _placement_reset_snapshot(scene, part)
+    _placement_refresh_view(window, scene, roles, part)
+    tag_redraw()
+    return True
+
+
+def _placement_add_mode(window, part):
+    scene = _get_scene(window) if window is not None else None
+    if scene is None or part is None:
+        return None
+    _placement_capture_global(scene, part)
+    if runtime.placement_part_id != core.part_id(part) or runtime.placement_rotation is None:
+        _placement_enter_edit(scene, part)
+    try:
+        mode = core.add_placement_mode(part, activate=True)
+    except Exception as exc:
+        _log_exception("add_placement_mode", exc)
+        toast("无法新增摆放模式", warn=True)
+        return None
+    runtime.placement_mode_id = mode["id"]
+    runtime.placement_rotation = core._coerce_rotation(mode.get("rotation"))
+    _placement_reset_snapshot(scene, part)
+    tag_redraw()
+    return mode
+
+
+def _placement_move_mode(window, part, mode_id, delta):
+    scene = _get_scene(window) if window is not None else None
+    if scene is None or part is None:
+        return False
+    _placement_capture_global(scene, part)
+    try:
+        core.move_placement_mode(part, mode_id, delta)
+    except Exception as exc:
+        _log_exception("move_placement_mode", exc)
+        return False
+    runtime.placement_snapshot = _placement_snapshot(scene, part)
+    tag_redraw()
+    return True
+
+
+def _placement_delete_mode(window, part, mode_id):
+    scene = _get_scene(window) if window is not None else None
+    roles = _roles_for_window(window) if window is not None else None
+    if scene is None or part is None:
+        return False
+    try:
+        if len(core.placement_modes(part)) <= 1:
+            toast("至少需要保留一个摆放模式", warn=True)
+            return False
+    except Exception:
+        return False
+    browser = roles["browser"] if roles is not None else None
+    if browser is not None:
+        try:
+            _switch_to_object_mode(window, browser)
+        except Exception:
+            pass
+    _placement_capture_global(scene, part)
+    active = core.active_placement_mode(part)
+    was_active = active is not None and active["id"] == str(mode_id)
+    old_q = runtime.placement_rotation or core._coerce_rotation(active.get("rotation") if active else None)
+    try:
+        core.delete_placement_mode(part, mode_id)
+    except Exception as exc:
+        _log_exception("delete_placement_mode", exc)
+        toast("无法删除摆放模式", warn=True)
+        return False
+    if was_active:
+        new_active = core.active_placement_mode(part)
+        new_q = core.active_placement_quaternion(part) if new_active is not None else _placement_identity_quaternion()
+        delta = new_q @ old_q.inverted()
+        core.apply_placement_rotation(scene, part, delta, compensate_instances=True, include_bool=True)
+        runtime.placement_rotation = new_q
+        runtime.placement_mode_id = new_active["id"] if new_active is not None else ""
+        _placement_reset_snapshot(scene, part)
+        if roles is not None:
+            _placement_refresh_view(window, scene, roles, part)
+    tag_redraw()
+    return True
+
+
+def _placement_start_rotate(window, part):
+    """Select the whole part and start Blender's native Rotate tool around its origin."""
+    scene = _get_scene(window) if window is not None else None
+    roles = _roles_for_window(window) if window is not None else None
+    if scene is None or roles is None or part is None:
+        return False
+    browser = roles["browser"]
+    try:
+        if not _switch_to_object_mode(window, browser):
+            toast("无法切换到物体模式", warn=True)
+            return False
+    except Exception:
+        pass
+    _placement_capture_global(scene, part)
+    if runtime.placement_part_id != core.part_id(part) or runtime.placement_rotation is None:
+        _placement_enter_edit(scene, part)
+    roots = core.placement_edit_roots(scene, part, include_bool=True)
+    if not roots:
+        toast("空零件没有可旋转的物体", warn=True)
+        return False
+    try:
+        core.select_only(roots, roots[0], window.view_layer if window is not None else None)
+    except Exception as exc:
+        _log_exception("placement_select_roots", exc)
+        return False
+    runtime.hover_id = None
+    runtime.hover_control = None
+    runtime.tooltip = None
+
+    def _invoke():
+        try:
+            win = window if window is not None else _get_window()
+            current_area = browser
+            region = _find_region(current_area, "WINDOW")
+            if win is None or region is None:
+                return None
+            with _override_for_area(win, current_area, region):
+                bpy.ops.transform.rotate("INVOKE_DEFAULT", center_override=(0.0, 0.0, 0.0))
+        except Exception as exc:
+            _log_exception("start_placement_rotate", exc)
+            toast("无法开始旋转模式，请直接选择整个零件后按 R", warn=True)
+        return None
+
+    try:
+        bpy.app.timers.register(_invoke, first_interval=0.06)
+    except Exception as exc:
+        _log_exception("schedule_placement_rotate", exc)
+        return False
+    tag_redraw()
+    return True
+
+
+def _placement_watch(token):
+    if not runtime.installed or token != runtime.watch_token:
+        return None
+    try:
+        if runtime.loading or runtime.placement_saving:
+            return 0.1
+        window = _get_window()
+        if window is None:
+            return 0.1
+        scene = _get_scene(window)
+        if scene is None or not _workspace_is_parts(window.workspace):
+            return 0.1
+        if core.get_mode(scene) != core.MODE_EDIT:
+            return 0.1
+        part = core.get_active_part(scene)
+        if part is None:
+            return 0.1
+        if runtime.placement_part_id != core.part_id(part):
+            return 0.1
+        _placement_capture_global(scene, part)
+    except Exception as exc:
+        _log_exception("placement_watch", exc)
+    return 0.1
+
+
+def _placement_suspend_for_save():
+    """Write the mode-less base orientation into the .blend file."""
+    if runtime.placement_saving:
+        return False
+    if runtime.placement_part_id == "" or runtime.placement_rotation is None:
+        return False
+    scene = runtime.placement_scene
+    part = core.get_part(scene, runtime.placement_part_id) if scene is not None else None
+    if scene is None or part is None:
+        _placement_reset_runtime()
+        return False
+    _placement_capture_global(scene, part)
+    quat = runtime.placement_rotation
+    runtime.placement_save_serial += 1
+    serial = runtime.placement_save_serial
+    runtime.placement_saving = True
+    runtime.placement_restore_pending = True
+    if quat is not None:
+        core.apply_placement_rotation(
+            scene, part, quat.inverted(), compensate_instances=True, include_bool=True,
+        )
+
+    def _fallback():
+        if runtime.placement_saving and runtime.placement_save_serial == serial:
+            _placement_restore_after_save()
+        return None
+
+    try:
+        bpy.app.timers.register(_fallback, first_interval=1.5, persistent=True)
+    except Exception:
+        pass
+    return True
+
+
+def _placement_restore_after_save():
+    """Re-apply the transient placement orientation after a successful save."""
+    if not runtime.placement_saving:
+        return False
+    scene = runtime.placement_scene
+    part = core.get_part(scene, runtime.placement_part_id) if scene is not None else None
+    quat = runtime.placement_rotation
+    if scene is not None and part is not None and quat is not None:
+        core.apply_placement_rotation(
+            scene, part, quat, compensate_instances=True, include_bool=True,
+        )
+        _placement_reset_snapshot(scene, part)
+    runtime.placement_saving = False
+    runtime.placement_restore_pending = False
+    tag_redraw()
+    return True
+
+
 def enter_edit_now(part, window=None):
     """Enter part-edit mode; requires that the workspace is already active."""
     window = window or _get_window()
@@ -1130,6 +1583,10 @@ def enter_edit_now(part, window=None):
     _apply_edit_chrome(browser)
     objects = core.part_edit_objects(scene, part)
     core.set_mode(scene, core.MODE_EDIT, core.part_id(part))
+    try:
+        _placement_enter_edit(scene, part)
+    except Exception as exc:
+        _log_exception("placement_enter_edit", exc)
     runtime.menu = None
     runtime.hover_id = None
     runtime.hover_control = None
@@ -1155,6 +1612,10 @@ def _finish_edit_logic(window, roles, part, refresh_thumbnail=True):
     browser = roles["browser"]
     # Leave any mode first.  Tab / sculpt can be active while the toolbar is used.
     _switch_to_object_mode(window, browser)
+    try:
+        _placement_restore_base(scene, part)
+    except Exception as exc:
+        _log_exception("placement_restore_base", exc)
     _leave_local_view(browser, roles)
     # Definitions are recentred while they have not been placed yet.  This
     # keeps the drop pivot (bottom center) predictable for the first instance.
@@ -1197,6 +1658,10 @@ def exit_edit_now(window=None, refresh_thumbnail=True):
         return True, ""
     if not _workspace_is_parts(window.workspace):
         part = core.get_active_part(scene)
+        try:
+            _placement_restore_base(scene, part)
+        except Exception as exc:
+            _log_exception("placement_restore_base", exc)
         core.set_mode(scene, core.MODE_BROWSE, core.part_id(part) if part is not None else "")
         if part is not None:
             try:
@@ -1207,6 +1672,11 @@ def exit_edit_now(window=None, refresh_thumbnail=True):
         return True, ""
     roles = _roles_for_window(window)
     if roles is None:
+        part = core.get_active_part(scene)
+        try:
+            _placement_restore_base(scene, part)
+        except Exception as exc:
+            _log_exception("placement_restore_base", exc)
         core.set_mode(scene, core.MODE_BROWSE)
         return True, ""
     part = core.get_active_part(scene)
@@ -1339,6 +1809,9 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
     full = bar_w >= 450.0
     back_label = bar_w >= 470.0
     cy = bar_y + (bar_h - 32.0) * 0.5
+    placement_w = min(190.0, max(96.0, bar_w - 16.0))
+    placement_h = 28.0
+    placement_rect = (bar_x, bar_y + bar_h + 8.0, placement_w, placement_h)
 
     back_w = 62.0 if back_label else 34.0
     add_w = 58.0 if full else 34.0
@@ -1366,7 +1839,7 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
     # The toolbar lives at the bottom so Blender's navigation gizmo can stay
     # visible in the top-right corner of the edit viewport.
     content_top = h - 12.0
-    content_bottom = bar_y + bar_h + 12.0
+    content_bottom = placement_rect[1] + placement_rect[3] + 12.0
     content_h = max(40.0, content_top - content_bottom)
     cx = left_reserved + (w - left_reserved) * 0.5
     cy_empty = content_bottom + content_h * 0.5
@@ -1386,7 +1859,7 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
         "bottom_reserved": float(bottom_reserved or 0.0),
         "back": back_rect, "divider_x": divider_x, "title_x": title_x,
         "title_w": title_w, "add": add_rect, "boolean": bool_rect,
-        "mode": mode_rect, "done": done_rect,
+        "mode": mode_rect, "done": done_rect, "placement": placement_rect,
         "content_top": content_top, "content_bottom": content_bottom,
         "center": (cx, cy_empty), "quick_buttons": quick_buttons,
         "has_objects": has_objects,
@@ -1473,6 +1946,62 @@ def _build_menu_items(kind, window, scene, roles, part=None):
             })
         return items
 
+    if kind == "placement":
+        if part is None:
+            return items
+        modes = core.placement_modes(part)
+        active = core.active_placement_mode(part)
+        active_id = active["id"] if active is not None else ""
+        active_index = next(
+            (i for i, mode in enumerate(modes) if mode["id"] == active_id), -1,
+        )
+        for index, mode in enumerate(modes):
+            label = mode["name"]
+            if index == 0:
+                label = f"{label}  ·  拖出默认"
+            items.append({
+                "label": label, "icon": "cube",
+                "action": ("placement_select", mode["id"]),
+                "checked": mode["id"] == active_id,
+            })
+        items.append({"separator": True})
+        items.append({
+            "label": "新增摆放模式", "icon": "plus",
+            "action": ("placement_add", None),
+        })
+        roots = []
+        try:
+            roots = core.placement_edit_roots(scene, part, include_bool=True)
+        except Exception:
+            pass
+        items.append({
+            "label": "旋转当前模式", "icon": "refresh",
+            "action": ("placement_rotate", None),
+            "disabled": not roots or active is None,
+        })
+        items.append({
+            "label": "重命名当前模式…", "icon": "pencil",
+            "action": ("placement_rename", active_id),
+            "disabled": not active_id,
+        })
+        items.append({
+            "label": "上移当前模式", "icon": "arrow_up",
+            "action": ("placement_move", (active_id, -1)),
+            "disabled": not active_id or active_index <= 0,
+        })
+        items.append({
+            "label": "下移当前模式", "icon": "arrow_down",
+            "action": ("placement_move", (active_id, 1)),
+            "disabled": not active_id or active_index < 0 or active_index >= len(modes) - 1,
+        })
+        items.append({
+            "label": "删除当前模式", "icon": "trash",
+            "action": ("placement_delete", active_id),
+            "disabled": not active_id or len(modes) <= 1,
+            "danger": True,
+        })
+        return items
+
     if kind == "mode":
         mode = _object_mode()
         try:
@@ -1526,6 +2055,8 @@ def _build_menu_items(kind, window, scene, roles, part=None):
 def _menu_width(kind):
     if kind in ("mode", "context"):
         return 216.0
+    if kind == "placement":
+        return 264.0
     return 206.0
 
 
@@ -1548,14 +2079,17 @@ def _menu_spec(kind, w, h, window, scene, roles, part=None, click=None, n_parts=
         anchor = bl["new_rect"]
         x = anchor[0] + anchor[2] - menu_w
         y_top = anchor[1] - 6.0
-    elif kind in ("add_object", "add_boolean", "mode"):
+    elif kind in ("add_object", "add_boolean", "mode", "placement"):
         has_objects = bool(part and core.part_edit_objects(scene, part))
         el = _edit_layout(
             w, h, has_objects, part=part, scene=scene,
             left_reserved=_edit_reserved_width(roles),
             bottom_reserved=_browser_bottom_overlay_height(roles),
         )
-        btn = {"add_object": el["add"], "add_boolean": el["boolean"], "mode": el["mode"]}[kind]
+        btn = {
+            "add_object": el["add"], "add_boolean": el["boolean"],
+            "mode": el["mode"], "placement": el["placement"],
+        }[kind]
         x = btn[0]
         # The edit toolbar is at the bottom, so its menus open upwards.
         y_top = btn[1] + btn[3] + 8.0 + menu_h
@@ -1743,7 +2277,7 @@ def hit_test(lx, ly, window, scene, roles, mode, part):
         for name, key in (
             ("back", "toolbar_back"), ("add", "toolbar_add"),
             ("boolean", "toolbar_boolean"), ("mode", "toolbar_mode"),
-            ("done", "toolbar_done"),
+            ("done", "toolbar_done"), ("placement", "toolbar_placement"),
         ):
             if _rect_contains(el[name], lx, ly):
                 return (key, None)
@@ -1789,6 +2323,8 @@ def _control_from_target(target):
         return "mode", None
     if kind == "toolbar_done":
         return "done", None
+    if kind == "toolbar_placement":
+        return "placement", None
     if kind == "quick_add":
         return "quick_" + value, None
     if kind == "menu_item":
@@ -1848,7 +2384,7 @@ def _hover_update(window, lx, ly):
             else:
                 new_hover_id = None
             # Tooltips for compact toolbar buttons.
-            if mode == core.MODE_EDIT and new_control in ("back", "add", "boolean", "mode"):
+            if mode == core.MODE_EDIT and new_control in ("back", "add", "boolean", "mode", "placement"):
                 wsize = _window_region_size(roles)
                 if wsize is not None:
                     has_objects = bool(part and core.part_edit_objects(scene, part))
@@ -1860,7 +2396,7 @@ def _hover_update(window, lx, ly):
                     need_tip = (
                         (new_control == "back" and not el["back_label"])
                         or (new_control in ("add", "boolean") and not el["full"])
-                        or new_control == "mode"
+                        or new_control in ("mode", "placement")
                     )
                     if need_tip:
                         new_tooltip = {
@@ -1868,6 +2404,7 @@ def _hover_update(window, lx, ly):
                             "add": "添加物体",
                             "boolean": "添加布尔物体",
                             "mode": "切换当前模式",
+                            "placement": "摆放模式（第一项为拖出默认）",
                         }.get(new_control)
             if new_control in ("browser_bg", "toolbar_bg", "empty_bg", "menu_bg", "submenu_bg"):
                 new_control = None
@@ -2139,6 +2676,20 @@ def _draw_mode_control(rect, hovered, mode):
     gfx.draw_icon("arrow_down", x + w - 13.0, y + h * 0.5, 12.0, COL_TEXT_DIM, 1.5)
 
 
+def _draw_placement_control(rect, hovered, part):
+    x, y, w, h = rect
+    fill = COL_BTN_HOVER if hovered else COL_BTN
+    gfx.draw_rect(x, y, w, h, fill, radius=8.0, segments=6)
+    gfx.draw_border(x, y, w, h, fill, (1.0, 1.0, 1.0, 0.08), radius=8.0, thickness=1.0)
+    active = core.active_placement_mode(part) if part is not None else None
+    name = active["name"] if active is not None else "无"
+    label = gfx.fit_text(f"摆放：{name}", max(20.0, w - 29.0 - 21.0), 11.4)
+    gfx.draw_icon("cube", x + 15.0, y + h * 0.5, 14.0, COL_TEXT, 1.4)
+    gfx.draw_text(x + 27.0, y + h * 0.5, label, 11.4, COL_TEXT, valign="CENTER",
+                  max_width=max(20.0, w - 27.0 - 20.0))
+    gfx.draw_icon("arrow_down", x + w - 12.0, y + h * 0.5, 11.0, COL_TEXT_DIM, 1.4)
+
+
 def _draw_edit(ctx, window, scene, roles, runtime, w, h, part):
     has_objects = bool(part and core.part_edit_objects(scene, part))
     el = _edit_layout(
@@ -2185,6 +2736,9 @@ def _draw_edit(ctx, window, scene, roles, runtime, w, h, part):
     _draw_mode_control(el["mode"], runtime.hover_control == "mode", mode)
     _draw_toolbar_button(el["done"], "完成", "check", runtime.hover_control == "done",
                          True, primary=True, tooltip_icon_size=14.0)
+    _draw_placement_control(
+        el["placement"], runtime.hover_control == "placement", part,
+    )
 
     if not has_objects:
         cx, cy = el["center"]
@@ -2730,6 +3284,43 @@ def _handle_menu_action(window, row):
         _call_operator("delete_part", invoke=True, part_id=value)
     elif kind == "set_mode":
         _set_object_mode_ui(window, value)
+    elif kind == "placement_select":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            _placement_set_mode(window, part, value)
+    elif kind == "placement_add":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            mode = _placement_add_mode(window, part)
+            if mode is not None:
+                toast(f"已新增摆放模式：{mode['name']}，请用“旋转当前模式”调整朝向")
+    elif kind == "placement_rotate":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            _placement_start_rotate(window, part)
+    elif kind == "placement_rename":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            _call_operator(
+                "rename_placement_mode", invoke=True,
+                part_id=core.part_id(part), mode_id=value,
+            )
+    elif kind == "placement_delete":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            mode = core.get_placement_mode(part, value)
+            name = mode["name"] if mode is not None else ""
+            if _placement_delete_mode(window, part, value):
+                toast(f"已删除摆放模式：{name}")
+    elif kind == "placement_move":
+        part = core.get_active_part(_get_scene(window))
+        if part is not None:
+            try:
+                mode_id_value, delta = value
+            except Exception:
+                mode_id_value, delta = value, 0
+            if _placement_move_mode(window, part, mode_id_value, delta):
+                toast("已上移当前摆放模式" if int(delta) < 0 else "已下移当前摆放模式")
     elif kind == "set_shading":
         _set_shading_ui(window, value)
     elif kind == "toggle_overlays":
@@ -2855,6 +3446,9 @@ def _perform_click_target(window, target, lx, ly):
         return True
     if kind == "toolbar_mode":
         _open_menu("mode", part=core.get_active_part(scene))
+        return True
+    if kind == "toolbar_placement":
+        _open_menu("placement", part=core.get_active_part(scene))
         return True
     if kind == "quick_add":
         _call_operator("add_object", kind=value)
@@ -3033,11 +3627,16 @@ def _drag_instance_drop(window, event):
         _clear_drag_state()
         return False
     part_id_value = drag.get("part_id", "")
+    part = core.get_part(_get_scene(window), part_id_value)
+    rotation = core.default_placement_euler(part) if part is not None else None
     _clear_drag_state()
-    _call_operator(
-        "place_instance", part_id=part_id_value,
-        location=(float(point.x), float(point.y), float(point.z)),
-    )
+    kwargs = {
+        "part_id": part_id_value,
+        "location": (float(point.x), float(point.y), float(point.z)),
+    }
+    if rotation is not None:
+        kwargs["rotation"] = rotation
+    _call_operator("place_instance", **kwargs)
     return True
 
 
@@ -4288,6 +4887,10 @@ def _finalize_workspace(initial=False):
         _apply_workspace_chrome(window, initial=initial)
         active = core.get_active_part(scene) if core.get_mode(scene) == core.MODE_EDIT else None
         if active is not None:
+            try:
+                _placement_enter_edit(scene, active)
+            except Exception as exc:
+                _log_exception("placement_enter_edit", exc)
             refresh_edit_isolation(active, frame=False)
         thumbnails.sync_scene(scene)
         runtime.setup_busy = False
@@ -4413,6 +5016,10 @@ def _finish_parts_activation(window, initial=False, reset=True):
         _apply_workspace_chrome(window, initial=initial)
         active = core.get_active_part(scene) if core.get_mode(scene) == core.MODE_EDIT else None
         if active is not None:
+            try:
+                _placement_enter_edit(scene, active)
+            except Exception as exc:
+                _log_exception("placement_enter_edit", exc)
             refresh_edit_isolation(active, frame=False)
         thumbnails.sync_scene(scene)
     runtime.setup_busy = False
@@ -4594,6 +5201,7 @@ def _after_load_timer(attempt=0):
     runtime.menu = None
     runtime.drag = None
     runtime.pending_action = None
+    _placement_reset_runtime()
     runtime.gpu_textures.clear()
     _invalidate_highlight()
     scene = _get_scene(window)
@@ -4623,6 +5231,7 @@ def install():
     runtime.installed = True
     runtime.modal_active = False
     runtime.draw_error_seen.clear()
+    _placement_reset_runtime()
     gfx.load_font()
     try:
         handle = bpy.types.SpaceView3D.draw_handler_add(_draw_post_pixel, (runtime,), "WINDOW", "POST_PIXEL")
@@ -4654,10 +5263,24 @@ def install():
         )
     except Exception:
         pass
+    try:
+        bpy.app.timers.register(
+            lambda token=watch_token: _placement_watch(token), first_interval=0.1, persistent=True,
+        )
+    except Exception:
+        pass
 
 
 def uninstall():
     global runtime
+    try:
+        if runtime.placement_part_id and runtime.placement_scene is not None:
+            part = core.get_part(runtime.placement_scene, runtime.placement_part_id)
+            if part is not None:
+                _placement_restore_base(runtime.placement_scene, part)
+    except Exception as exc:
+        _log_exception("placement_uninstall_restore", exc)
+    _placement_reset_runtime()
     runtime.installed = False
     runtime.setup_token += 1
     runtime.setup_busy = False
@@ -4701,6 +5324,7 @@ def uninstall():
 def on_load_post(*args):
     if not runtime.installed:
         return
+    _placement_reset_runtime()
     runtime.loading = True
     try:
         # Timers created while a file is loading are discarded when loading
@@ -4713,4 +5337,24 @@ def on_load_post(*args):
 def on_undo_post(*args):
     # Mode/state may have changed; let the next redraw show the data's state.
     tag_redraw()
+
+
+@bpy.app.handlers.persistent
+def on_save_pre(*args):
+    if not runtime.installed:
+        return
+    try:
+        _placement_suspend_for_save()
+    except Exception as exc:
+        _log_exception("on_save_pre", exc)
+
+
+@bpy.app.handlers.persistent
+def on_save_post(*args):
+    if not runtime.installed:
+        return
+    try:
+        _placement_restore_after_save()
+    except Exception as exc:
+        _log_exception("on_save_post", exc)
 

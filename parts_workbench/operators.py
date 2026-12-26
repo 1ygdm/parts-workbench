@@ -446,6 +446,70 @@ class PARTS_WORKBENCH_OT_rename_part(bpy.types.Operator):
             pass
 
 
+class PARTS_WORKBENCH_OT_rename_placement_mode(bpy.types.Operator):
+    bl_idname = "parts_workbench.rename_placement_mode"
+    bl_label = "重命名摆放模式"
+    bl_description = "修改这个摆放模式的名称"
+    bl_options = {"REGISTER", "UNDO"}
+
+    part_id: bpy.props.StringProperty(name="零件 ID", default="")
+    mode_id: bpy.props.StringProperty(name="摆放模式 ID", default="")
+    name: bpy.props.StringProperty(name="名称", default="", maxlen=64)
+
+    def invoke(self, context, event):
+        part = _part_for_scene(context.scene, self.part_id)
+        if part is None:
+            self.report({"ERROR"}, "找不到这个零件")
+            return {"CANCELLED"}
+        mode = core.get_placement_mode(part, self.mode_id)
+        if mode is None:
+            self.report({"ERROR"}, "找不到这个摆放模式")
+            return {"CANCELLED"}
+        self.name = mode["name"]
+        _begin_native_dialog(self)
+        try:
+            return context.window_manager.invoke_props_dialog(self, width=320)
+        except Exception:
+            try:
+                return context.window_manager.invoke_props_dialog(self)
+            except Exception:
+                _end_native_dialog(self)
+                raise
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="摆放模式名称（第一项为拖出默认）")
+        layout.prop(self, "name", text="")
+
+    def execute(self, context):
+        try:
+            part = _part_for_scene(context.scene, self.part_id)
+            if part is None:
+                self.report({"ERROR"}, "找不到这个零件")
+                return {"CANCELLED"}
+            try:
+                actual = core.rename_placement_mode(part, self.mode_id, self.name)
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                ui.toast(str(exc), warn=True)
+                return {"CANCELLED"}
+            ui.runtime.menu = None
+            ui.tag_redraw()
+            self.report({"INFO"}, f"已重命名摆放模式：{actual}")
+            return {"FINISHED"}
+        finally:
+            _end_native_dialog(self)
+
+    def cancel(self, context):
+        _end_native_dialog(self)
+
+    def __del__(self):
+        try:
+            _end_native_dialog(self)
+        except Exception:
+            pass
+
+
 class PARTS_WORKBENCH_OT_duplicate_part(bpy.types.Operator):
     bl_idname = "parts_workbench.duplicate_part"
     bl_label = "复制零件"
@@ -734,6 +798,7 @@ classes = (
     PARTS_WORKBENCH_OT_add_boolean,
     PARTS_WORKBENCH_OT_add_modifier,
     PARTS_WORKBENCH_OT_rename_part,
+    PARTS_WORKBENCH_OT_rename_placement_mode,
     PARTS_WORKBENCH_OT_duplicate_part,
     PARTS_WORKBENCH_OT_mirror_part,
     PARTS_WORKBENCH_OT_delete_part,

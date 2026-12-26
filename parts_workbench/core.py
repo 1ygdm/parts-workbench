@@ -8,12 +8,13 @@ save/load without any external database.
 
 from __future__ import annotations
 
+import json
 import math
 import uuid
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 # ---------------------------------------------------------------------------
 # Custom property keys / constants
@@ -33,10 +34,13 @@ KEY_THUMB_REV = "parts_workbench_thumb_rev"
 KEY_THUMB_PATH = "parts_workbench_thumb_path"
 KEY_ASSEMBLY = "parts_workbench_assembly"
 KEY_INSTANCE_PART = "parts_workbench_instance_part"
+KEY_PLACEMENT_MODES = "parts_workbench_placement_modes"
+KEY_ACTIVE_PLACEMENT_MODE = "parts_workbench_active_placement_mode"
 
 ASSEMBLY_NAME = "装配"
 SCENE_SCHEMA = "parts_workbench_schema"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+PLACEMENT_DEFAULT_NAME = "默认"
 
 SCENE_ACTIVE = "parts_workbench_active_id"
 SCENE_MODE = "parts_workbench_mode"
@@ -100,6 +104,299 @@ def part_id(coll) -> str:
 
 def part_label(coll) -> str:
     return coll.name if coll is not None else ""
+
+
+# ---------------------------------------------------------------------------
+# Placement modes (named whole-part orientations)
+# ---------------------------------------------------------------------------
+
+def _identity_quaternion():
+    return Quaternion((1.0, 0.0, 0.0, 0.0))
+
+
+def _coerce_rotation(value):
+    """Return a normalized quaternion from a Quaternion or [w, x, y, z]."""
+    try:
+        if isinstance(value, Quaternion):
+            q = value.copy()
+        elif value is not None and len(value) == 4:
+            q = Quaternion((float(value[0]), float(value[1]), float(value[2]), float(value[3])))
+        else:
+            return _identity_quaternion()
+        if q.magnitude < 1e-12:
+            return _identity_quaternion()
+        return q.normalized()
+    except Exception:
+        return _identity_quaternion()
+
+
+def _quat_list(q):
+    q = _coerce_rotation(q)
+    return [float(q.w), float(q.x), float(q.y), float(q.z)]
+
+
+def _mode_quat(mode):
+    return _coerce_rotation(mode.get("rotation") if isinstance(mode, dict) else None)
+
+
+def _default_mode(rotation=None, name=None):
+    return {
+        "id": _uid(),
+        "name": (name or PLACEMENT_DEFAULT_NAME)[:64],
+        "rotation": _quat_list(rotation if rotation is not None else _identity_quaternion()),
+    }
+
+
+def _parse_placement_modes(raw):
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    modes = []
+    seen_ids = set()
+    for index, item in enumerate(data):
+        if not isinstance(item, dict):
+            continue
+        mode_id = str(item.get("id", "") or "").strip()
+        if not mode_id or mode_id in seen_ids:
+            mode_id = _uid()
+        seen_ids.add(mode_id)
+        name = str(item.get("name", "") or "").strip()
+        if not name:
+            name = PLACEMENT_DEFAULT_NAME if index == 0 else f"摆放 {index + 1}"
+        modes.append({
+            "id": mode_id,
+            "name": name[:64],
+            "rotation": _quat_list(item.get("rotation")),
+        })
+    return modes
+
+
+def _write_placement_modes(part, modes):
+    part[KEY_PLACEMENT_MODES] = json.dumps(modes, ensure_ascii=False, separators=(",", ":"))
+
+
+def ensure_placement_modes(part):
+    """Ensure a part has at least one valid placement mode and a valid active mode."""
+    if part is None:
+        return []
+    raw = part.get(KEY_PLACEMENT_MODES)
+    modes = _parse_placement_modes(raw)
+    if not modes:
+        modes = [_default_mode()]
+    encoded = json.dumps(modes, ensure_ascii=False, separators=(",", ":"))
+    changed = raw != encoded
+    active_id = str(part.get(KEY_ACTIVE_PLACEMENT_MODE, "") or "")
+    ids = [mode["id"] for mode in modes]
+    if active_id not in ids:
+        active_id = ids[0]
+        try:
+            part[KEY_ACTIVE_PLACEMENT_MODE] = active_id
+        except Exception:
+            pass
+        changed = True
+    if changed:
+        try:
+            _write_placement_modes(part, modes)
+        except Exception:
+            pass
+    return modes
+
+
+def placement_modes(part):
+    return ensure_placement_modes(part)
+
+
+def placement_mode_ids(part):
+    return [mode["id"] for mode in placement_modes(part)]
+
+
+def get_placement_mode(part, mode_id):
+    for mode in placement_modes(part):
+        if mode["id"] == str(mode_id):
+            return mode
+    return None
+
+
+def active_placement_mode(part):
+    modes = placement_modes(part)
+    if not modes:
+        return None
+    active_id = str(part.get(KEY_ACTIVE_PLACEMENT_MODE, "") or "")
+    for mode in modes:
+        if mode["id"] == active_id:
+            return mode
+    return modes[0]
+
+
+def _next_placement_name(modes):
+    used = {str(mode.get("name", "")).casefold() for mode in modes}
+    number = max(2, len(modes) + 1)
+    while True:
+        candidate = f"朝向 {number}"
+        if candidate.casefold() not in used:
+            return candidate
+        number += 1
+
+
+def _unique_placement_name_for_rename(modes, desired, ignore_id=None):
+    base = (desired or "").strip()
+    if not base:
+        raise ValueError("摆放模式名称不能为空")
+    base = base[:64]
+    used = {
+        str(mode.get("name", "")).casefold()
+        for mode in modes
+        if mode.get("id") != ignore_id
+    }
+    if base.casefold() not in used:
+        return base
+    number = 2
+    while True:
+        candidate = f"{base} {number}"[:64]
+        if candidate.casefold() not in used:
+            return candidate
+        number += 1
+
+
+def default_placement_quaternion(part):
+    modes = placement_modes(part)
+    return _mode_quat(modes[0]) if modes else _identity_quaternion()
+
+
+def default_placement_euler(part):
+    return tuple(default_placement_quaternion(part).to_euler("XYZ"))
+
+
+def active_placement_quaternion(part):
+    mode = active_placement_mode(part)
+    return _mode_quat(mode) if mode is not None else _identity_quaternion()
+
+
+def set_active_placement_mode(part, mode_id):
+    modes = placement_modes(part)
+    mode_id = str(mode_id or "")
+    if not any(mode["id"] == mode_id for mode in modes):
+        raise ValueError("找不到这个摆放模式")
+    part[KEY_ACTIVE_PLACEMENT_MODE] = mode_id
+    return mode_id
+
+
+def add_placement_mode(part, name=None, rotation=None, activate=True):
+    modes = placement_modes(part)
+    if rotation is None:
+        current = active_placement_mode(part)
+        rotation = _mode_quat(current) if current is not None else _identity_quaternion()
+    if name:
+        mode_name = _unique_placement_name_for_rename(modes, name)
+    else:
+        mode_name = _next_placement_name(modes)
+    mode = _default_mode(rotation=rotation, name=mode_name)
+    modes.append(mode)
+    _write_placement_modes(part, modes)
+    if activate:
+        part[KEY_ACTIVE_PLACEMENT_MODE] = mode["id"]
+    return dict(mode)
+
+
+def rename_placement_mode(part, mode_id, new_name):
+    modes = placement_modes(part)
+    mode_id = str(mode_id or "")
+    for index, mode in enumerate(modes):
+        if mode["id"] != mode_id:
+            continue
+        mode["name"] = _unique_placement_name_for_rename(modes, new_name, ignore_id=mode_id)
+        _write_placement_modes(part, modes)
+        return mode["name"]
+    raise ValueError("找不到这个摆放模式")
+
+
+def set_placement_rotation(part, mode_id, rotation):
+    modes = placement_modes(part)
+    mode_id = str(mode_id or "")
+    q = _coerce_rotation(rotation)
+    for mode in modes:
+        if mode["id"] != mode_id:
+            continue
+        mode["rotation"] = _quat_list(q)
+        _write_placement_modes(part, modes)
+        return _mode_quat(mode)
+    raise ValueError("找不到这个摆放模式")
+
+
+def move_placement_mode(part, mode_id, delta):
+    modes = placement_modes(part)
+    mode_id = str(mode_id or "")
+    index = next((i for i, mode in enumerate(modes) if mode["id"] == mode_id), -1)
+    if index < 0:
+        raise ValueError("找不到这个摆放模式")
+    target = max(0, min(len(modes) - 1, index + int(delta)))
+    if target != index:
+        mode = modes.pop(index)
+        modes.insert(target, mode)
+        _write_placement_modes(part, modes)
+    return target
+
+
+def delete_placement_mode(part, mode_id):
+    modes = placement_modes(part)
+    if len(modes) <= 1:
+        raise ValueError("至少需要保留一个摆放模式")
+    mode_id = str(mode_id or "")
+    index = next((i for i, mode in enumerate(modes) if mode["id"] == mode_id), -1)
+    if index < 0:
+        raise ValueError("找不到这个摆放模式")
+    removed = modes.pop(index)
+    _write_placement_modes(part, modes)
+    active_id = str(part.get(KEY_ACTIVE_PLACEMENT_MODE, "") or "")
+    if active_id == mode_id or active_id not in [mode["id"] for mode in modes]:
+        new_index = min(index, len(modes) - 1)
+        part[KEY_ACTIVE_PLACEMENT_MODE] = modes[new_index]["id"]
+    return removed
+
+
+def _mirror_placement_quaternion(rotation, axis):
+    """Reflect a rotation across an axis through the part origin."""
+    axis = str(axis or "").upper()
+    if axis not in {"X", "Y", "Z"}:
+        return _coerce_rotation(rotation)
+    signs = [1.0, 1.0, 1.0]
+    signs["XYZ".index(axis)] = -1.0
+    reflection = Matrix.Diagonal(signs)
+    matrix = reflection @ _coerce_rotation(rotation).to_matrix() @ reflection
+    return _coerce_rotation(matrix.to_quaternion())
+
+
+def copy_placement_modes(source, target, mirror_axis=None):
+    """Copy placement modes to a duplicated part, remapping the active mode id."""
+    source_modes = placement_modes(source)
+    if not source_modes:
+        return []
+    active_source = active_placement_mode(source)
+    active_source_id = active_source["id"] if active_source is not None else ""
+    copied = []
+    active_target_id = ""
+    for mode in source_modes:
+        new_id = _uid()
+        rotation = _mode_quat(mode)
+        if mirror_axis is not None:
+            rotation = _mirror_placement_quaternion(rotation, mirror_axis)
+        copied.append({
+            "id": new_id,
+            "name": mode["name"],
+            "rotation": _quat_list(rotation),
+        })
+        if mode["id"] == active_source_id:
+            active_target_id = new_id
+    _write_placement_modes(target, copied)
+    if not active_target_id:
+        active_target_id = copied[0]["id"]
+    target[KEY_ACTIVE_PLACEMENT_MODE] = active_target_id
+    return copied
 
 
 def _iter_collections(root):
@@ -205,6 +502,10 @@ def normalize_scene(scene):
                 coll[KEY_THUMB_PATH] = ""
             except Exception:
                 pass
+        try:
+            ensure_placement_modes(coll)
+        except Exception:
+            pass
 
     try:
         scene[SCENE_ORDER_COUNTER] = order_counter
@@ -477,8 +778,9 @@ def create_instance(scene, part, location=None, rotation=None, name=None):
         pass
     obj.location = Vector(location) if location is not None else Vector((0.0, 0.0, 0.0))
     try:
-        if rotation is not None:
-            obj.rotation_euler = rotation
+        if rotation is None:
+            rotation = default_placement_euler(part)
+        obj.rotation_euler = rotation
         obj.rotation_mode = "XYZ"
     except Exception:
         pass
@@ -533,6 +835,10 @@ def migrate_scene(scene):
         after = ensure_part_bool_collection(scene, part)
         if before is None and after is not None:
             changed = True
+        try:
+            ensure_placement_modes(part)
+        except Exception:
+            pass
     if schema < SCHEMA_VERSION:
         try:
             scene[SCENE_SCHEMA] = SCHEMA_VERSION
@@ -1351,6 +1657,10 @@ def duplicate_part(scene, part, name=None, mirror_axis=None):
     new_part[KEY_ORDER] = order
     new_part[KEY_THUMB_REV] = int(part.get(KEY_THUMB_REV, 1) or 1)
     new_part[KEY_THUMB_PATH] = ""
+    try:
+        copy_placement_modes(part, new_part, mirror_axis=mirror_axis)
+    except Exception:
+        ensure_placement_modes(new_part)
 
     source_bool = ensure_part_bool_collection(scene, part)
     new_bool = ensure_part_bool_collection(scene, new_part)
@@ -1715,6 +2025,97 @@ def normalize_part_origin(part, scene=None):
     except Exception:
         pass
     return pivot
+
+
+def placement_edit_roots(scene, part, include_bool=True):
+    """Root objects of the part (+ its Boolean helpers) for whole-part rotation."""
+    if part is None:
+        return []
+    members = list(part_objects(part))
+    if include_bool:
+        try:
+            members.extend(part_bool_objects(scene, part))
+        except Exception:
+            pass
+    deduped = []
+    seen = set()
+    for obj in members:
+        if obj is None:
+            continue
+        try:
+            ptr = obj.as_pointer()
+        except Exception:
+            ptr = id(obj)
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        deduped.append(obj)
+    member_set = set(deduped)
+    return [obj for obj in deduped if obj.parent is None or obj.parent not in member_set]
+
+
+def _rotation_is_identity(q):
+    try:
+        return abs(float(q.w)) >= 1.0 - 1e-12
+    except Exception:
+        return True
+
+
+def _compensate_instances(scene, part, source_matrix):
+    """Right-multiply the inverse of a source rotation onto each instance empty."""
+    if scene is None or part is None:
+        return 0
+    inverse = source_matrix.inverted()
+    count = 0
+    for obj in part_instances(scene, part):
+        try:
+            obj.matrix_world = obj.matrix_world @ inverse
+            count += 1
+        except Exception:
+            continue
+    return count
+
+
+def compensate_part_instances(scene, part, source_rotation):
+    """Keep assembly instances fixed while the source definition is rotated."""
+    q = _coerce_rotation(source_rotation)
+    if _rotation_is_identity(q):
+        return 0
+    count = _compensate_instances(scene, part, q.to_matrix().to_4x4())
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    return count
+
+
+def apply_placement_rotation(scene, part, rotation, compensate_instances=True,
+                             include_bool=True):
+    """Rotate the whole part source around the library origin.
+
+    The scene instances are counter-rotated by default so the assembly remains
+    visually unchanged.  This is the primitive used for entering, leaving and
+    switching placement modes.
+    """
+    q = _coerce_rotation(rotation)
+    if _rotation_is_identity(q):
+        return 0
+    matrix = q.to_matrix().to_4x4()
+    roots = placement_edit_roots(scene, part, include_bool=include_bool)
+    rotated = 0
+    for obj in roots:
+        try:
+            obj.matrix_world = matrix @ obj.matrix_world
+            rotated += 1
+        except Exception:
+            continue
+    if compensate_instances:
+        _compensate_instances(scene, part, matrix)
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    return rotated
 
 
 def recenter_part_if_unplaced(scene, part):

@@ -37,8 +37,9 @@ blender --command extension install-file -r user_default -e dist/parts_workbench
 建议在干净的 Blender 用户配置中完成安装验证，至少检查：
 
 - 扩展清单版本、`maintainer`、`__version__`；
-- 布局升级和三个示例文件加载；
+- 布局升级和示例文件加载（含 `PartsWorkbench_Placement.blend`）；
 - 零件卡片新建/编辑/完成、`＋ 布尔物体`、布尔库与手动 Boolean 修改器；
+- 摆放模式的新增/切换/排序/删除，以及已有实例保持不动；
 - 镜像零件、模式下拉切换、绘制/雕刻模式工具栏避让；
 - 保存并重新打开 `.blend` 后数据与缩略图仍在。
 

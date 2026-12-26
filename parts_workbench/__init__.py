@@ -16,7 +16,7 @@ import bpy
 
 from . import core, gfx, operators, panels, thumbnails, ui
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 CLASSES = (
     ui.PARTS_WORKBENCH_OT_overlay_modal,
@@ -52,6 +52,14 @@ def register():
     except Exception:
         pass
     try:
+        bpy.app.handlers.save_pre.append(ui.on_save_pre)
+    except Exception:
+        pass
+    try:
+        bpy.app.handlers.save_post.append(ui.on_save_post)
+    except Exception:
+        pass
+    try:
         bpy.app.handlers.undo_post.append(_on_undo_post)
     except Exception:
         pass
@@ -60,6 +68,8 @@ def register():
 def unregister():
     for handler_list, handler in (
         (bpy.app.handlers.load_post, ui.on_load_post),
+        (bpy.app.handlers.save_pre, ui.on_save_pre),
+        (bpy.app.handlers.save_post, ui.on_save_post),
         (bpy.app.handlers.undo_post, _on_undo_post),
     ):
         try:
