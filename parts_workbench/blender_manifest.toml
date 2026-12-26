@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "parts_workbench"
-version = "1.4.0"
+version = "1.5.0"
 name = "零件工作台 Parts Workbench"
 tagline = "零件库、布尔库、摆放模式与集合实例装配工作流"
 maintainer = "一根呆猫"

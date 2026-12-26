@@ -16,7 +16,7 @@ import bpy
 
 from . import core, gfx, operators, panels, thumbnails, ui
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 CLASSES = (
     ui.PARTS_WORKBENCH_OT_overlay_modal,

@@ -3,6 +3,30 @@
 All notable changes to Parts Workbench are documented here.
 Versioning follows Semantic Versioning; the extension manifest and `__version__` always carry the same version.
 
+## 1.5.0 (2026-12-26)
+
+### Added
+
+- **Placement-mode preview strip** in the part editor: every placement mode is represented by a rendered preview tile with index, name, active border and first-mode **默认** marker.
+- Preview tiles support left-click switching, press-and-drag reordering, a right-click menu (**旋转当前模式/旋转此模式**, **重命名此模式…**, **删除此模式**) and a trailing **+** tile that copies the active mode rotation and activates the new mode.
+- Per-mode thumbnail rendering/cache; previews track each mode's target rotation and regenerate after mode rotation or geometry changes.
+- Part-card thumbnails now use the **#1 placement mode** and refresh when the first mode, its rotation, or the mode order changes.
+- New screenshots for the native toolbar, the preview strip and the preview context menu.
+
+### Changed
+
+- Part editing now shows Blender's native 3D viewport header by default (mode switch, View/Select/Add/Object, transform controls).
+- The custom bottom `+ 物体`, `完成` and mode-switch controls were removed. The bottom bar keeps **返回** and **＋布尔物体**; objects are added through the native Add menu or `Shift+A`.
+- Alternate exit entries in the sidebar and View menu were relabeled **返回零件库**, and the `exit_edit` operator label now uses the same wording.
+- The old placement pill/menu was replaced by the preview strip and its context menu.
+- The card thumbnail cache key now includes the first mode rotation; existing 1.4.0 projects regenerate affected thumbnails automatically.
+
+### Notes
+
+- Scene schema remains 4 and workspace layout version remains 3; no destructive file migration is required.
+- Mode previews and card thumbnails are cached in the Blender user cache and are not packed into `.blend` files.
+- Mode previews are rendered relative to the active source rotation via camera compensation, so editing a mode does not bake that edit rotation into other preview images.
+
 ## 1.4.0 (2026-12-26)
 
 ### Added

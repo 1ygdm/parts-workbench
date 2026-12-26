@@ -45,7 +45,7 @@ class PARTS_WORKBENCH_MT_topbar(bpy.types.Menu):
         scene = context.scene
         layout.operator("parts_workbench.open_workspace", text="打开零件工作台", icon="WORKSPACE")
         if scene is not None and core.get_mode(scene) == core.MODE_EDIT:
-            layout.operator("parts_workbench.exit_edit", text="完成当前编辑", icon="CHECKMARK")
+            layout.operator("parts_workbench.exit_edit", text="返回零件库", icon="CHECKMARK")
         layout.separator()
         layout.menu("PARTS_WORKBENCH_MT_new_part", text="新建零件", icon="ADD")
         layout.operator(
@@ -76,7 +76,7 @@ class PARTS_WORKBENCH_PT_main(bpy.types.Panel):
             part = core.get_active_part(scene)
             if mode == core.MODE_EDIT and part is not None:
                 col.label(text=f"正在编辑：{part.name}", icon="MESH_CUBE")
-                col.operator("parts_workbench.exit_edit", text="完成编辑", icon="CHECKMARK")
+                col.operator("parts_workbench.exit_edit", text="返回零件库", icon="CHECKMARK")
             col.operator("parts_workbench.open_workspace", text="显示零件工作台", icon="WORKSPACE")
         else:
             col.label(text="尚未打开工作区", icon="INFO")
@@ -118,7 +118,7 @@ def _draw_parts_view_menu(self, context):
     layout.operator("parts_workbench.open_workspace", text="打开零件工作台", icon="WORKSPACE")
     layout.menu(PARTS_WORKBENCH_MT_new_part.bl_idname, text="新建零件", icon="ADD")
     if context.scene is not None and core.get_mode(context.scene) == core.MODE_EDIT:
-        layout.operator("parts_workbench.exit_edit", text="完成当前编辑", icon="CHECKMARK")
+        layout.operator("parts_workbench.exit_edit", text="返回零件库", icon="CHECKMARK")
 
 
 classes = (

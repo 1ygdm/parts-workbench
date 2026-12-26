@@ -73,6 +73,7 @@ class Runtime:
         self.installed = False
         self.draw_handles = []
         self.gpu_textures = {}          # part_id -> {"path", "image", "texture"}
+        self.gpu_mode_textures = {}     # "<part_id>:<mode_id>" -> {"path", "image", "texture"}
         self.highlight_pid = None
         self.highlight_batches = None
         self.hover_id = None
@@ -102,6 +103,9 @@ class Runtime:
         self.dialog_owner = None
         self.drag = None
         self.drag_cursor = False
+        self.placement_drag = None
+        self.placement_preview_dirty = False
+        self.placement_preview_due = 0.0
         self.outliner_busy = False
         self.outliner_token = 0
         self.loading = False
@@ -330,8 +334,14 @@ def toast(text, warn=False, seconds=2.4):
 def on_thumbnails_changed(part_id=None):
     if part_id is None:
         runtime.gpu_textures.clear()
+        runtime.gpu_mode_textures.clear()
     else:
-        runtime.gpu_textures.pop(str(part_id), None)
+        pid = str(part_id)
+        runtime.gpu_textures.pop(pid, None)
+        prefix = pid + ":"
+        for key in list(runtime.gpu_mode_textures.keys()):
+            if str(key).startswith(prefix):
+                runtime.gpu_mode_textures.pop(key, None)
     tag_redraw()
 
 
@@ -349,6 +359,25 @@ def _ensure_texture(part):
     except Exception:
         return None
     runtime.gpu_textures[pid] = {"path": path, "image": image, "texture": texture}
+    return texture
+
+
+def _ensure_mode_texture(part, mode):
+    image = thumbnails.get_mode_image(part, mode)
+    if image is None:
+        return None
+    pid = core.part_id(part)
+    mode_id = str(mode.get("id", ""))
+    key = f"{pid}:{mode_id}"
+    path = thumbnails.mode_preview_expected_file(part, mode)
+    entry = runtime.gpu_mode_textures.get(key)
+    if entry is not None and entry.get("path") == path and entry.get("image") == image:
+        return entry.get("texture")
+    try:
+        texture = gpu.texture.from_image(image)
+    except Exception:
+        return None
+    runtime.gpu_mode_textures[key] = {"path": path, "image": image, "texture": texture}
     return texture
 
 
@@ -390,7 +419,10 @@ def _apply_edit_chrome(area):
     space = area.spaces.active
     if space is None or space.type != "VIEW_3D":
         return
-    _try_set(space, "show_region_header", False)
+    # Part editing intentionally uses Blender's native viewport header (mode
+    # dropdown, View/Select/Add/Object menus, transform controls) so the custom
+    # overlay no longer has to provide an Add-Object button or a mode switch.
+    _try_set(space, "show_region_header", True)
     _try_set(space, "show_region_tool_header", False)
     _try_set(space, "show_region_toolbar", True)
     _try_set(space, "show_region_ui", False)
@@ -1125,6 +1157,9 @@ def _placement_reset_runtime():
     runtime.placement_saving = False
     runtime.placement_restore_pending = False
     runtime.placement_native_rotate_pending = False
+    runtime.placement_preview_dirty = False
+    runtime.placement_preview_due = 0.0
+    runtime.placement_drag = None
 
 
 def _placement_matrix_close(a, b, tol=1e-4):
@@ -1174,6 +1209,47 @@ def _placement_reset_snapshot(scene, part):
     runtime.placement_snapshot = _placement_snapshot(scene, part)
 
 
+def _placement_first_mode_id(part):
+    try:
+        modes = core.placement_modes(part)
+    except Exception:
+        return ""
+    if not modes:
+        return ""
+    return str(modes[0].get("id", ""))
+
+
+def _placement_refresh_card_thumbnail(part):
+    if part is None:
+        return False
+    try:
+        return thumbnails.ensure_card_thumbnail(part)
+    except Exception as exc:
+        _log_exception("placement_card_thumbnail", exc)
+        return False
+
+
+def _placement_schedule_previews(part):
+    if part is None:
+        return
+    try:
+        thumbnails.schedule_mode_previews(part)
+    except Exception as exc:
+        _log_exception("placement_mode_previews", exc)
+
+
+def _placement_mark_previews_dirty(delay=0.4):
+    runtime.placement_preview_dirty = True
+    runtime.placement_preview_due = time.monotonic() + float(delay)
+
+
+def _placement_refresh_previews(part):
+    runtime.placement_preview_dirty = False
+    runtime.placement_preview_due = 0.0
+    _placement_refresh_card_thumbnail(part)
+    _placement_schedule_previews(part)
+
+
 def _placement_enter_edit(scene, part):
     """Apply the active placement mode while a part is being edited."""
     if scene is None or part is None:
@@ -1182,6 +1258,8 @@ def _placement_enter_edit(scene, part):
     if runtime.placement_part_id == pid and runtime.placement_rotation is not None:
         runtime.placement_scene = scene
         _placement_reset_snapshot(scene, part)
+        _placement_refresh_card_thumbnail(part)
+        _placement_schedule_previews(part)
         return True
     if runtime.placement_part_id and runtime.placement_rotation is not None:
         old_scene = runtime.placement_scene or scene
@@ -1200,6 +1278,8 @@ def _placement_enter_edit(scene, part):
     runtime.placement_rotation = quat
     runtime.placement_scene = scene
     _placement_reset_snapshot(scene, part)
+    _placement_refresh_card_thumbnail(part)
+    _placement_schedule_previews(part)
     return True
 
 
@@ -1278,6 +1358,7 @@ def _placement_capture_global(scene, part):
     core.compensate_part_instances(scene, part, delta_q)
     runtime.placement_rotation = new_q
     runtime.placement_snapshot = current
+    _placement_mark_previews_dirty()
     tag_redraw()
     return True
 
@@ -1338,6 +1419,7 @@ def _placement_set_mode(window, part, mode_id):
     runtime.placement_mode_id = target["id"]
     runtime.placement_rotation = new_q
     _placement_reset_snapshot(scene, part)
+    _placement_schedule_previews(part)
     _placement_refresh_view(window, scene, roles, part)
     tag_redraw()
     return True
@@ -1359,6 +1441,7 @@ def _placement_add_mode(window, part):
     runtime.placement_mode_id = mode["id"]
     runtime.placement_rotation = core._coerce_rotation(mode.get("rotation"))
     _placement_reset_snapshot(scene, part)
+    _placement_schedule_previews(part)
     tag_redraw()
     return mode
 
@@ -1368,12 +1451,17 @@ def _placement_move_mode(window, part, mode_id, delta):
     if scene is None or part is None:
         return False
     _placement_capture_global(scene, part)
+    old_first = _placement_first_mode_id(part)
     try:
         core.move_placement_mode(part, mode_id, delta)
     except Exception as exc:
         _log_exception("move_placement_mode", exc)
         return False
+    new_first = _placement_first_mode_id(part)
     runtime.placement_snapshot = _placement_snapshot(scene, part)
+    if old_first != new_first:
+        _placement_refresh_card_thumbnail(part)
+    _placement_schedule_previews(part)
     tag_redraw()
     return True
 
@@ -1396,6 +1484,7 @@ def _placement_delete_mode(window, part, mode_id):
         except Exception:
             pass
     _placement_capture_global(scene, part)
+    old_first = _placement_first_mode_id(part)
     active = core.active_placement_mode(part)
     was_active = active is not None and active["id"] == str(mode_id)
     old_q = runtime.placement_rotation or core._coerce_rotation(active.get("rotation") if active else None)
@@ -1415,8 +1504,90 @@ def _placement_delete_mode(window, part, mode_id):
         _placement_reset_snapshot(scene, part)
         if roles is not None:
             _placement_refresh_view(window, scene, roles, part)
+    new_first = _placement_first_mode_id(part)
+    if old_first != new_first:
+        _placement_refresh_card_thumbnail(part)
+    _placement_schedule_previews(part)
     tag_redraw()
     return True
+
+
+def _placement_mode_index(part, mode_id):
+    try:
+        return core.placement_mode_ids(part).index(str(mode_id))
+    except Exception:
+        return -1
+
+
+def _placement_move_mode_to(window, part, mode_id, target_index):
+    if part is None:
+        return False
+    try:
+        count = len(core.placement_modes(part))
+        current = _placement_mode_index(part, mode_id)
+        target = max(0, min(int(target_index), max(0, count - 1)))
+    except Exception:
+        return False
+    if current < 0 or current == target:
+        return False
+    return _placement_move_mode(window, part, mode_id, target - current)
+
+
+def _start_placement_drag(press, event):
+    runtime.placement_drag = {
+        "part_id": str(press.get("part_id", "")),
+        "mode_id": str(press.get("mode_id", "")),
+        "start_index": int(press.get("index", 0)),
+        "start_x": float(press.get("start_x", getattr(event, "mouse_x", 0.0))),
+        "start_y": float(press.get("start_y", getattr(event, "mouse_y", 0.0))),
+        "mouse_x": float(getattr(event, "mouse_x", 0.0)),
+        "mouse_y": float(getattr(event, "mouse_y", 0.0)),
+        "gap": int(press.get("index", 0)),
+        "insert_gap": int(press.get("index", 0)),
+        "target_index": int(press.get("index", 0)),
+    }
+    runtime.hover_id = None
+    runtime.hover_control = None
+    runtime.hover_menu_item = -1
+    runtime.tooltip = None
+    _invalidate_highlight()
+    tag_redraw()
+
+
+def _placement_mode_drag_update(window, event):
+    drag = runtime.placement_drag
+    if drag is None:
+        return
+    try:
+        drag["mouse_x"] = float(event.mouse_x)
+        drag["mouse_y"] = float(event.mouse_y)
+    except Exception:
+        pass
+    roles, lx, ly = _event_region_coords(window, event)
+    runtime.cursor = (lx, ly) if lx is not None else None
+    if lx is not None and roles is not None:
+        scene = _get_scene(window)
+        part = core.get_active_part(scene)
+        wsize = _window_region_size(roles)
+        if part is not None and wsize is not None and drag.get("part_id") == core.part_id(part):
+            has_objects = bool(core.part_edit_objects(scene, part))
+            el = _edit_layout(
+                wsize[0], wsize[1], has_objects, part=part, scene=scene,
+                left_reserved=_edit_reserved_width(roles),
+                bottom_reserved=_browser_bottom_overlay_height(roles),
+            )
+            tiles = el["mode_tiles"]
+            target = 0
+            if tiles:
+                best = None
+                for index, tile in enumerate(tiles):
+                    cx = tile["rect"][0] + tile["rect"][2] * 0.5
+                    distance = abs(lx - cx)
+                    if best is None or distance < best:
+                        best = distance
+                        target = index
+            drag["target_index"] = target
+    tag_redraw()
 
 
 def _placement_start_rotate(window, part):
@@ -1491,6 +1662,13 @@ def _placement_watch(token):
         if runtime.placement_part_id != core.part_id(part):
             return 0.1
         _placement_capture_global(scene, part)
+        if (
+            runtime.placement_preview_dirty
+            and time.monotonic() >= runtime.placement_preview_due
+            and not runtime.dialog_open
+            and not _foreign_modal_running(window)
+        ):
+            _placement_refresh_previews(part)
     except Exception as exc:
         _log_exception("placement_watch", exc)
     return 0.1
@@ -1806,18 +1984,12 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
     bar_x = margin + left_reserved
     bar_y = 12.0 + max(0.0, float(bottom_reserved or 0.0))
     bar_w = max(100.0, w - 2.0 * margin - left_reserved)
-    full = bar_w >= 450.0
-    back_label = bar_w >= 470.0
+    full = bar_w >= 400.0
+    back_label = bar_w >= 280.0
     cy = bar_y + (bar_h - 32.0) * 0.5
-    placement_w = min(190.0, max(96.0, bar_w - 16.0))
-    placement_h = 28.0
-    placement_rect = (bar_x, bar_y + bar_h + 8.0, placement_w, placement_h)
 
     back_w = 62.0 if back_label else 34.0
-    add_w = 58.0 if full else 34.0
     bool_w = 82.0 if full else 34.0
-    mode_w = 100.0
-    done_w = 56.0
     gap = 4.0
 
     x = bar_x + 8.0
@@ -1827,19 +1999,44 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
     title_x = divider_x + 1.0 + 8.0
 
     xr = bar_x + bar_w - 8.0
-    done_rect = (xr - done_w, cy, done_w, 32.0)
-    xr -= done_w + gap
-    mode_rect = (xr - mode_w, cy, mode_w, 32.0)
-    xr -= mode_w + gap
     bool_rect = (xr - bool_w, cy, bool_w, 32.0)
-    xr -= bool_w + gap
-    add_rect = (xr - add_w, cy, add_w, 32.0)
-    title_w = max(24.0, add_rect[0] - title_x - 6.0)
+    title_w = max(24.0, bool_rect[0] - title_x - 6.0)
 
-    # The toolbar lives at the bottom so Blender's navigation gizmo can stay
-    # visible in the top-right corner of the edit viewport.
+    # Placement-mode preview strip above the bottom bar.  Tiles shrink a bit
+    # when there are many modes so every mode (and the trailing "+") remains
+    # visible in a single compact row.
+    try:
+        modes = core.placement_modes(part) if part is not None else []
+    except Exception:
+        modes = []
+    tile_count = max(1, len(modes) + 1)
+    strip_gap = 6.0
+    strip_pad = 6.0
+    strip_y = bar_y + bar_h + 8.0
+    available_w = max(40.0, bar_w - strip_pad * 2.0)
+    tile_w = (available_w - strip_gap * max(0, tile_count - 1)) / float(tile_count)
+    tile_w = _clamp(tile_w, 26.0, 72.0)
+    thumb_size = max(14.0, min(60.0, tile_w - 10.0))
+    tile_h = max(50.0, min(84.0, thumb_size + 24.0))
+    strip_h = tile_h + 12.0
+    tile_y = strip_y + 6.0
+    content_bottom = strip_y + strip_h + 12.0
+
+    mode_tiles = []
+    cursor_x = bar_x + strip_pad
+    for index, mode in enumerate(modes):
+        mode_tiles.append({
+            "id": str(mode.get("id", "")),
+            "name": str(mode.get("name", "")),
+            "index": index,
+            "rect": (cursor_x, tile_y, tile_w, tile_h),
+        })
+        cursor_x += tile_w + strip_gap
+    mode_add_rect = (cursor_x, tile_y, tile_w, tile_h)
+
+    # The strip and bar live at the bottom so Blender's navigation gizmo can
+    # stay visible in the top-right corner of the edit viewport.
     content_top = h - 12.0
-    content_bottom = placement_rect[1] + placement_rect[3] + 12.0
     content_h = max(40.0, content_top - content_bottom)
     cx = left_reserved + (w - left_reserved) * 0.5
     cy_empty = content_bottom + content_h * 0.5
@@ -1858,8 +2055,11 @@ def _edit_layout(w, h, has_objects, part=None, scene=None, left_reserved=0.0,
         "bar_y": bar_y, "bar_h": bar_h, "full": full, "back_label": back_label,
         "bottom_reserved": float(bottom_reserved or 0.0),
         "back": back_rect, "divider_x": divider_x, "title_x": title_x,
-        "title_w": title_w, "add": add_rect, "boolean": bool_rect,
-        "mode": mode_rect, "done": done_rect, "placement": placement_rect,
+        "title_w": title_w, "boolean": bool_rect,
+        "mode_strip": (bar_x, strip_y, bar_w, strip_h),
+        "mode_tiles": mode_tiles, "mode_add": mode_add_rect,
+        "mode_tile_w": tile_w, "mode_tile_h": tile_h,
+        "mode_thumb_size": thumb_size,
         "content_top": content_top, "content_bottom": content_bottom,
         "center": (cx, cy_empty), "quick_buttons": quick_buttons,
         "has_objects": has_objects,
@@ -1909,7 +2109,7 @@ def _active_object_supports(scene, mode):
     return False
 
 
-def _build_menu_items(kind, window, scene, roles, part=None):
+def _build_menu_items(kind, window, scene, roles, part=None, mode_id=None):
     """Return a list of row definitions for the requested menu."""
     items = []
 
@@ -1946,59 +2146,34 @@ def _build_menu_items(kind, window, scene, roles, part=None):
             })
         return items
 
-    if kind == "placement":
+    if kind == "placement_mode":
         if part is None:
             return items
         modes = core.placement_modes(part)
+        mode = core.get_placement_mode(part, str(mode_id or ""))
+        if mode is None:
+            return items
         active = core.active_placement_mode(part)
-        active_id = active["id"] if active is not None else ""
-        active_index = next(
-            (i for i, mode in enumerate(modes) if mode["id"] == active_id), -1,
-        )
-        for index, mode in enumerate(modes):
-            label = mode["name"]
-            if index == 0:
-                label = f"{label}  ·  拖出默认"
-            items.append({
-                "label": label, "icon": "cube",
-                "action": ("placement_select", mode["id"]),
-                "checked": mode["id"] == active_id,
-            })
-        items.append({"separator": True})
-        items.append({
-            "label": "新增摆放模式", "icon": "plus",
-            "action": ("placement_add", None),
-        })
+        is_active = active is not None and active.get("id") == mode.get("id")
         roots = []
         try:
             roots = core.placement_edit_roots(scene, part, include_bool=True)
         except Exception:
             pass
         items.append({
-            "label": "旋转当前模式", "icon": "refresh",
-            "action": ("placement_rotate", None),
-            "disabled": not roots or active is None,
+            "label": "旋转当前模式" if is_active else "旋转此模式",
+            "icon": "refresh", "action": ("placement_rotate", mode["id"]),
+            "disabled": not roots,
         })
         items.append({
-            "label": "重命名当前模式…", "icon": "pencil",
-            "action": ("placement_rename", active_id),
-            "disabled": not active_id,
+            "label": "重命名此模式…", "icon": "pencil",
+            "action": ("placement_rename", mode["id"]),
         })
+        items.append({"separator": True})
         items.append({
-            "label": "上移当前模式", "icon": "arrow_up",
-            "action": ("placement_move", (active_id, -1)),
-            "disabled": not active_id or active_index <= 0,
-        })
-        items.append({
-            "label": "下移当前模式", "icon": "arrow_down",
-            "action": ("placement_move", (active_id, 1)),
-            "disabled": not active_id or active_index < 0 or active_index >= len(modes) - 1,
-        })
-        items.append({
-            "label": "删除当前模式", "icon": "trash",
-            "action": ("placement_delete", active_id),
-            "disabled": not active_id or len(modes) <= 1,
-            "danger": True,
+            "label": "删除此模式", "icon": "trash",
+            "action": ("placement_delete", mode["id"]),
+            "disabled": len(modes) <= 1, "danger": True,
         })
         return items
 
@@ -2053,16 +2228,14 @@ def _build_menu_items(kind, window, scene, roles, part=None):
 
 
 def _menu_width(kind):
-    if kind in ("mode", "context"):
+    if kind in ("mode", "context", "placement_mode"):
         return 216.0
-    if kind == "placement":
-        return 264.0
     return 206.0
 
 
-def _menu_spec(kind, w, h, window, scene, roles, part=None, click=None, n_parts=0):
+def _menu_spec(kind, w, h, window, scene, roles, part=None, click=None, n_parts=0, mode_id=None):
     """Compute geometry + rows for an open menu."""
-    items = _build_menu_items(kind, window, scene, roles, part=part)
+    items = _build_menu_items(kind, window, scene, roles, part=part, mode_id=mode_id)
     margin = 8.0
     row_h = 34.0
     sep_h = 9.0
@@ -2079,20 +2252,23 @@ def _menu_spec(kind, w, h, window, scene, roles, part=None, click=None, n_parts=
         anchor = bl["new_rect"]
         x = anchor[0] + anchor[2] - menu_w
         y_top = anchor[1] - 6.0
-    elif kind in ("add_object", "add_boolean", "mode", "placement"):
+    elif kind == "add_boolean":
         has_objects = bool(part and core.part_edit_objects(scene, part))
         el = _edit_layout(
             w, h, has_objects, part=part, scene=scene,
             left_reserved=_edit_reserved_width(roles),
             bottom_reserved=_browser_bottom_overlay_height(roles),
         )
-        btn = {
-            "add_object": el["add"], "add_boolean": el["boolean"],
-            "mode": el["mode"], "placement": el["placement"],
-        }[kind]
+        btn = el["boolean"]
         x = btn[0]
         # The edit toolbar is at the bottom, so its menus open upwards.
         y_top = btn[1] + btn[3] + 8.0 + menu_h
+    elif kind == "placement_mode":
+        cx, cy = click or (w * 0.5, h * 0.5)
+        x = cx
+        # Mode previews sit just above the bottom bar; open their context menu
+        # upward so it does not cover the toolbar.
+        y_top = cy + menu_h - 4.0
     elif kind == "context":
         cx, cy = click or (w * 0.5, h * 0.5)
         x = cx
@@ -2221,7 +2397,7 @@ def hit_test(lx, ly, window, scene, roles, mode, part):
     if runtime.menu is not None:
         kind = runtime.menu.get("kind")
         menu_part = None
-        if kind == "context":
+        if kind in ("context", "placement_mode"):
             menu_part = core.get_part(scene, runtime.menu.get("part_id", ""))
         elif part is not None:
             menu_part = part
@@ -2229,6 +2405,7 @@ def hit_test(lx, ly, window, scene, roles, mode, part):
         spec = _menu_spec(
             kind, rw, rh, window, scene, roles, part=menu_part,
             click=runtime.menu.get("click"), n_parts=n_parts,
+            mode_id=runtime.menu.get("mode_id"),
         )
         submenu = runtime.menu.get("submenu")
         if submenu:
@@ -2275,12 +2452,17 @@ def hit_test(lx, ly, window, scene, roles, mode, part):
             bottom_reserved=_browser_bottom_overlay_height(roles),
         )
         for name, key in (
-            ("back", "toolbar_back"), ("add", "toolbar_add"),
-            ("boolean", "toolbar_boolean"), ("mode", "toolbar_mode"),
-            ("done", "toolbar_done"), ("placement", "toolbar_placement"),
+            ("back", "toolbar_back"), ("boolean", "toolbar_boolean"),
         ):
             if _rect_contains(el[name], lx, ly):
                 return (key, None)
+        for tile in el["mode_tiles"]:
+            if _rect_contains(tile["rect"], lx, ly):
+                return ("placement_tile", tile["id"])
+        if _rect_contains(el["mode_add"], lx, ly):
+            return ("placement_add", None)
+        if _rect_contains(el["mode_strip"], lx, ly):
+            return ("mode_strip_bg", None)
         if not has_objects:
             for kind, rect in el["quick_buttons"]:
                 if _rect_contains(rect, lx, ly):
@@ -2315,16 +2497,12 @@ def _control_from_target(target):
         return "refresh", None
     if kind == "toolbar_back":
         return "back", None
-    if kind == "toolbar_add":
-        return "add", None
     if kind == "toolbar_boolean":
         return "boolean", None
-    if kind == "toolbar_mode":
-        return "mode", None
-    if kind == "toolbar_done":
-        return "done", None
-    if kind == "toolbar_placement":
-        return "placement", None
+    if kind == "placement_tile":
+        return "placement_tile:" + str(value), None
+    if kind == "placement_add":
+        return "placement_add", None
     if kind == "quick_add":
         return "quick_" + value, None
     if kind == "menu_item":
@@ -2384,7 +2562,7 @@ def _hover_update(window, lx, ly):
             else:
                 new_hover_id = None
             # Tooltips for compact toolbar buttons.
-            if mode == core.MODE_EDIT and new_control in ("back", "add", "boolean", "mode", "placement"):
+            if mode == core.MODE_EDIT and new_control in ("back", "boolean"):
                 wsize = _window_region_size(roles)
                 if wsize is not None:
                     has_objects = bool(part and core.part_edit_objects(scene, part))
@@ -2395,18 +2573,14 @@ def _hover_update(window, lx, ly):
                     )
                     need_tip = (
                         (new_control == "back" and not el["back_label"])
-                        or (new_control in ("add", "boolean") and not el["full"])
-                        or new_control in ("mode", "placement")
+                        or (new_control == "boolean" and not el["full"])
                     )
                     if need_tip:
                         new_tooltip = {
                             "back": "返回零件库",
-                            "add": "添加物体",
                             "boolean": "添加布尔物体",
-                            "mode": "切换当前模式",
-                            "placement": "摆放模式（第一项为拖出默认）",
                         }.get(new_control)
-            if new_control in ("browser_bg", "toolbar_bg", "empty_bg", "menu_bg", "submenu_bg"):
+            if new_control in ("browser_bg", "toolbar_bg", "empty_bg", "menu_bg", "submenu_bg", "mode_strip_bg"):
                 new_control = None
     changed = (
         new_hover_id != runtime.hover_id
@@ -2654,7 +2828,7 @@ def _draw_tooltip(runtime, el, w, h):
     if btn is None:
         return
     x = _clamp(btn[0] + btn[2] * 0.5 - box_w * 0.5, 8.0, max(8.0, w - 8.0 - box_w))
-    y = el["bar_y"] + el["bar_h"] + 8.0
+    y = el["mode_strip"][1] + el["mode_strip"][3] + 8.0
     gfx.draw_rect(x, y, box_w, box_h, (0.055, 0.06, 0.072, 0.98), radius=7.0, segments=6)
     gfx.draw_text(x + box_w * 0.5, y + box_h * 0.5, text, 11.5, COL_TEXT,
                   align="CENTER", valign="CENTER")
@@ -2688,6 +2862,122 @@ def _draw_placement_control(rect, hovered, part):
     gfx.draw_text(x + 27.0, y + h * 0.5, label, 11.4, COL_TEXT, valign="CENTER",
                   max_width=max(20.0, w - 27.0 - 20.0))
     gfx.draw_icon("arrow_down", x + w - 12.0, y + h * 0.5, 11.0, COL_TEXT_DIM, 1.4)
+
+
+def _draw_mode_tile(part, tile, el, runtime, active_id):
+    x, y, tw, th = tile["rect"]
+    tile_id = tile["id"]
+    index = int(tile.get("index", 0))
+    hovered = runtime.hover_control == ("placement_tile:" + tile_id)
+    active = tile_id == active_id
+    drag = runtime.placement_drag
+    dragging = bool(drag and drag.get("part_id") == core.part_id(part)
+                    and drag.get("mode_id") == tile_id)
+    fill = COL_CARD_HOVER if hovered else COL_CARD
+    if dragging:
+        fill = COL_BTN_HOVER
+    gfx.draw_rect(x + 1.0, y - 2.0, tw, th, (0.0, 0.0, 0.0, 0.26), radius=8.0, segments=6)
+    gfx.draw_border(
+        x, y, tw, th, fill, COL_ACCENT if active else COL_BORDER,
+        radius=8.0, thickness=2.0 if active else 1.0,
+    )
+    thumb = float(el.get("mode_thumb_size", 60.0))
+    image_x = x + (tw - thumb) * 0.5
+    image_y = y + th - 5.0 - thumb
+    gfx.draw_rect(image_x, image_y, thumb, thumb, COL_THUMB_BG, radius=5.0, segments=5)
+    mode = core.get_placement_mode(part, tile_id) if part is not None else None
+    texture = _ensure_mode_texture(part, mode) if mode is not None else None
+    if texture is not None:
+        gfx.draw_image(texture, image_x + 1.5, image_y + 1.5, thumb - 3.0, thumb - 3.0)
+    else:
+        gfx.draw_icon(
+            "cube", image_x + thumb * 0.5, image_y + thumb * 0.5,
+            max(10.0, thumb * 0.5), COL_TEXT_FAINT, 1.35,
+        )
+        if thumb >= 30.0 and mode is not None and thumbnails.is_mode_pending(part, mode):
+            gfx.draw_text(
+                image_x + thumb * 0.5, image_y + 7.0, "生成中", 7.5, COL_TEXT_FAINT,
+                align="CENTER", valign="CENTER", max_width=thumb - 6.0,
+            )
+    radius = 8.0 if thumb >= 26.0 else 6.5
+    badge_x = image_x + radius + 2.0
+    badge_y = image_y + thumb - radius - 2.0
+    gfx.draw_circle(badge_x, badge_y, radius, (0.050, 0.056, 0.068, 0.92),
+                    segments=18, fill=True)
+    gfx.draw_text(
+        badge_x, badge_y, str(index + 1), 8.4 if radius >= 8.0 else 7.2,
+        COL_TEXT, align="CENTER", valign="CENTER",
+    )
+    if index == 0:
+        if tw >= 54.0:
+            badge_text = "默认"
+            bw = gfx.text_size(badge_text, 7.8)[0] + 8.0
+            bx = image_x + thumb - bw - 2.0
+            by = image_y + thumb - 15.0
+            gfx.draw_rect(bx, by, bw, 13.0, COL_ACCENT, radius=4.0, segments=5)
+            gfx.draw_text(bx + bw * 0.5, by + 6.5, badge_text, 7.8, COL_ACCENT_TEXT,
+                          align="CENTER", valign="CENTER")
+        else:
+            gfx.draw_circle(image_x + thumb - 6.0, image_y + thumb - 6.0, 2.6,
+                            COL_ACCENT, segments=10, fill=True)
+    show_name = tw >= 44.0
+    if show_name:
+        label = gfx.fit_text(str(tile.get("name", "")), tw - 8.0, 9.2)
+        gfx.draw_text(
+            x + tw * 0.5, y + 9.5, label, 9.2,
+            COL_ACCENT if active else COL_TEXT_DIM,
+            align="CENTER", valign="CENTER", max_width=tw - 6.0,
+        )
+
+
+def _draw_mode_add_tile(el, runtime):
+    x, y, tw, th = el["mode_add"]
+    hovered = runtime.hover_control == "placement_add"
+    gfx.draw_rect(x + 1.0, y - 2.0, tw, th, (0.0, 0.0, 0.0, 0.22), radius=8.0, segments=6)
+    gfx.draw_border(
+        x, y, tw, th, COL_BTN_HOVER if hovered else COL_BTN,
+        COL_ACCENT if hovered else COL_BORDER, radius=8.0, thickness=1.2,
+    )
+    icon_y = y + th - 5.0 - float(el.get("mode_thumb_size", 60.0)) * 0.5
+    gfx.draw_icon("plus", x + tw * 0.5, icon_y, 22.0,
+                  COL_ACCENT if hovered else COL_TEXT_DIM, 1.7)
+    if tw >= 44.0:
+        gfx.draw_text(
+            x + tw * 0.5, y + 9.5, "添加", 9.2,
+            COL_ACCENT if hovered else COL_TEXT_DIM,
+            align="CENTER", valign="CENTER", max_width=tw - 6.0,
+        )
+
+
+def _draw_placement_strip(part, el, runtime):
+    sx, sy, sw, sh = el["mode_strip"]
+    gfx.draw_rect(sx + 2.0, sy - 3.0, sw, sh, (0.0, 0.0, 0.0, 0.24),
+                  radius=13.0, segments=6)
+    gfx.draw_border(sx, sy, sw, sh, COL_TOOLBAR, COL_TOOLBAR_BORDER,
+                    radius=12.0, thickness=1.0)
+    active = core.active_placement_mode(part) if part is not None else None
+    active_id = active.get("id", "") if active is not None else ""
+    for tile in el["mode_tiles"]:
+        _draw_mode_tile(part, tile, el, runtime, active_id)
+    _draw_mode_add_tile(el, runtime)
+    drag = runtime.placement_drag
+    if drag and part is not None and drag.get("part_id") == core.part_id(part):
+        tiles = el["mode_tiles"]
+        try:
+            target = int(drag.get("target_index", 0))
+            start = int(drag.get("start_index", 0))
+        except Exception:
+            target = start = 0
+        if tiles and target != start:
+            target = max(0, min(target, len(tiles) - 1))
+            target_rect = tiles[target]["rect"]
+            if target < start:
+                gx = target_rect[0] - 3.5
+            else:
+                gx = target_rect[0] + target_rect[2] + 3.5
+            ty = target_rect[1] - 1.0
+            th = target_rect[3] + 2.0
+            gfx.draw_rect(gx, ty, 3.0, th, COL_ACCENT, radius=1.5)
 
 
 def _draw_edit(ctx, window, scene, roles, runtime, w, h, part):
@@ -2728,17 +3018,11 @@ def _draw_edit(ctx, window, scene, roles, runtime, w, h, part):
     gfx.draw_text(title_x + 12.0, title_top - 18.0, meta, 10.3, COL_TEXT_DIM, valign="TOP",
                   max_width=max(20.0, el["title_w"] - 12.0))
 
-    # Right side buttons.
-    _draw_toolbar_button(el["add"], "物体" if el["full"] else "", "plus",
-                         runtime.hover_control == "add", el["full"], tooltip_icon_size=16.0)
+    # Right side: the remaining Boolean-helper entry.  Adding objects and
+    # switching Blender modes now happen in the visible native header.
     _draw_toolbar_button(el["boolean"], "布尔物体" if el["full"] else "", "plus",
                          runtime.hover_control == "boolean", el["full"], tooltip_icon_size=16.0)
-    _draw_mode_control(el["mode"], runtime.hover_control == "mode", mode)
-    _draw_toolbar_button(el["done"], "完成", "check", runtime.hover_control == "done",
-                         True, primary=True, tooltip_icon_size=14.0)
-    _draw_placement_control(
-        el["placement"], runtime.hover_control == "placement", part,
-    )
+    _draw_placement_strip(part, el, runtime)
 
     if not has_objects:
         cx, cy = el["center"]
@@ -2762,12 +3046,13 @@ def _draw_edit(ctx, window, scene, roles, runtime, w, h, part):
                           valign="CENTER", max_width=rect[2] - 48.0)
 
     _draw_tooltip(runtime, el, w, h)
-    _draw_toast(runtime, w, h, scene, y=el["bar_y"] + el["bar_h"] + 12.0)
+    _draw_toast(runtime, w, h, scene,
+                y=el["mode_strip"][1] + el["mode_strip"][3] + 12.0)
 
     if runtime.menu is not None:
         kind = runtime.menu.get("kind")
         menu_part = part
-        if kind == "context":
+        if kind in ("context", "placement_mode"):
             menu_part = core.get_part(scene, runtime.menu.get("part_id", ""))
         _draw_open_menu(window, scene, roles, runtime, menu_part, w, h,
                         len(core.list_parts(scene)))
@@ -2864,7 +3149,8 @@ def _draw_open_menu(window, scene, roles, runtime, part, w, h, n_parts):
         return
     kind = runtime.menu.get("kind")
     spec = _menu_spec(kind, w, h, window, scene, roles, part=part,
-                      click=runtime.menu.get("click"), n_parts=n_parts)
+                      click=runtime.menu.get("click"), n_parts=n_parts,
+                      mode_id=runtime.menu.get("mode_id"))
     submenu = runtime.menu.get("submenu")
     parent_hover = runtime.hover_menu_item
     if submenu:
@@ -3201,11 +3487,13 @@ def _call_operator(op_name, invoke=False, **kwargs):
         return None
 
 
-def _open_menu(kind, part=None, click=None):
+def _open_menu(kind, part=None, click=None, mode_id=None):
     runtime.menu = {"kind": kind}
-    if kind == "context" and part is not None:
+    if kind in ("context", "placement_mode") and part is not None:
         runtime.menu["part_id"] = core.part_id(part)
         runtime.menu["click"] = click
+    if kind == "placement_mode" and mode_id is not None:
+        runtime.menu["mode_id"] = mode_id
     runtime.hover_menu_item = -1
     runtime.hover_submenu_item = -1
     runtime.tooltip = None
@@ -3297,6 +3585,11 @@ def _handle_menu_action(window, row):
     elif kind == "placement_rotate":
         part = core.get_active_part(_get_scene(window))
         if part is not None:
+            if value:
+                active = core.active_placement_mode(part)
+                if active is None or active.get("id") != value:
+                    if not _placement_set_mode(window, part, value):
+                        return
             _placement_start_rotate(window, part)
     elif kind == "placement_rename":
         part = core.get_active_part(_get_scene(window))
@@ -3435,20 +3728,23 @@ def _perform_click_target(window, target, lx, ly):
     if kind == "new":
         _open_menu("new_part")
         return True
-    if kind == "toolbar_back" or kind == "toolbar_done":
+    if kind == "toolbar_back":
         _call_operator("exit_edit")
-        return True
-    if kind == "toolbar_add":
-        _open_menu("add_object", part=core.get_active_part(scene))
         return True
     if kind == "toolbar_boolean":
         _open_menu("add_boolean", part=core.get_active_part(scene))
         return True
-    if kind == "toolbar_mode":
-        _open_menu("mode", part=core.get_active_part(scene))
+    if kind == "placement_tile":
+        part = core.get_active_part(scene)
+        if part is not None:
+            _placement_set_mode(window, part, value)
         return True
-    if kind == "toolbar_placement":
-        _open_menu("placement", part=core.get_active_part(scene))
+    if kind == "placement_add":
+        part = core.get_active_part(scene)
+        if part is not None:
+            mode = _placement_add_mode(window, part)
+            if mode is not None:
+                toast(f"已新增摆放模式：{mode['name']}；右键预览图可旋转、重命名或删除")
         return True
     if kind == "quick_add":
         _call_operator("add_object", kind=value)
@@ -3476,7 +3772,7 @@ def _perform_click_target(window, target, lx, ly):
         # right click on card
         _open_menu("context", part=value, click=(lx, ly))
         return True
-    if kind in ("browser_bg", "empty_bg", "toolbar_bg"):
+    if kind in ("browser_bg", "empty_bg", "toolbar_bg", "mode_strip_bg"):
         return True
     return False
 
@@ -3680,6 +3976,9 @@ def _enforce_assembly_constraints(window=None):
 
 
 def _modal_mouse_update(operator, window, event):
+    if runtime.placement_drag is not None:
+        _placement_mode_drag_update(window, event)
+        return
     if runtime.drag is not None:
         try:
             runtime.drag["mouse_x"] = float(event.mouse_x)
@@ -3758,7 +4057,9 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
     def invoke(self, context, event):
         runtime.modal_active = True
         self._card_press = None
+        self._tile_press = None
         self._consumed_press = False
+        runtime.placement_drag = None
         context.window_manager.modal_handler_add(self)
         # Initialise hover state from the current mouse position when possible.
         try:
@@ -3772,6 +4073,7 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
     def cancel(self, context):
         runtime.modal_active = False
         self._card_press = None
+        self._tile_press = None
         self._consumed_press = False
         runtime.cursor = None
         runtime.menu = None
@@ -3779,6 +4081,7 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
         runtime.hover_control = None
         runtime.tooltip = None
         runtime.drag = None
+        runtime.placement_drag = None
 
     def modal(self, context, event):
         if not runtime.installed:
@@ -3802,10 +4105,28 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
         window = context.window
         if window is None:
             return {"PASS_THROUGH"}
+        # Native header menus and other UI popups own the event loop while
+        # open.  Never consume events that belong to them.  Dialogs owned by
+        # this add-on are handled below by cancelling the overlay.
+        try:
+            if (
+                not runtime.dialog_open
+                and getattr(context, "region_popup", None) is not None
+            ):
+                return {"PASS_THROUGH"}
+        except Exception:
+            pass
         if not _is_workspace_active(window):
             self._card_press = None
-            if runtime.drag is not None or runtime.hover_id is not None or runtime.menu is not None:
+            self._tile_press = None
+            if (
+                runtime.drag is not None
+                or runtime.placement_drag is not None
+                or runtime.hover_id is not None
+                or runtime.menu is not None
+            ):
                 runtime.drag = None
+                runtime.placement_drag = None
                 runtime.hover_id = None
                 runtime.hover_control = None
                 runtime.menu = None
@@ -3815,12 +4136,21 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
         # loop.  Cancel ourselves so Blender's UI popup gets mouse clicks.
         if runtime.dialog_open:
             self._card_press = None
+            self._tile_press = None
             runtime.drag = None
+            runtime.placement_drag = None
             return {"CANCELLED"}
         if _foreign_modal_running(window):
-            if self._card_press is not None or runtime.drag is not None:
+            if (
+                self._card_press is not None
+                or self._tile_press is not None
+                or runtime.drag is not None
+                or runtime.placement_drag is not None
+            ):
                 self._card_press = None
+                self._tile_press = None
                 _clear_drag_state()
+                runtime.placement_drag = None
             return {"PASS_THROUGH"}
 
         try:
@@ -3841,20 +4171,49 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
                         part_now = core.get_part(scene_now, press.get("part_id", ""))
                         if part_now is not None:
                             _start_drag_state(part_now, event)
+                if self._tile_press is not None and runtime.placement_drag is None:
+                    try:
+                        sx = float(self._tile_press.get("start_x", event.mouse_x))
+                        sy = float(self._tile_press.get("start_y", event.mouse_y))
+                        dx = float(event.mouse_x) - sx
+                        dy = float(event.mouse_y) - sy
+                    except Exception:
+                        dx = dy = 0.0
+                    if dx * dx + dy * dy >= 25.0:
+                        press = self._tile_press
+                        self._tile_press = None
+                        scene_now = _get_scene(window)
+                        part_now = core.get_part(scene_now, press.get("part_id", ""))
+                        if part_now is not None and len(core.placement_modes(part_now)) > 1:
+                            _start_placement_drag(press, event)
                 _modal_mouse_update(self, window, event)
-                if runtime.drag is not None:
+                if runtime.drag is not None or runtime.placement_drag is not None:
                     return {"RUNNING_MODAL"}
                 return {"PASS_THROUGH"}
 
             if event.type == "WINDOW_DEACTIVATE":
-                if self._card_press is not None or runtime.drag is not None:
+                if (
+                    self._card_press is not None
+                    or self._tile_press is not None
+                    or runtime.drag is not None
+                    or runtime.placement_drag is not None
+                ):
                     self._card_press = None
+                    self._tile_press = None
+                    runtime.placement_drag = None
                     _clear_drag_state()
                 return {"PASS_THROUGH"}
 
             if event.type == "ESC":
-                if self._card_press is not None or runtime.drag is not None:
+                if (
+                    self._card_press is not None
+                    or self._tile_press is not None
+                    or runtime.drag is not None
+                    or runtime.placement_drag is not None
+                ):
                     self._card_press = None
+                    self._tile_press = None
+                    runtime.placement_drag = None
                     _clear_drag_state()
                     return {"RUNNING_MODAL"}
                 if runtime.menu is not None:
@@ -3868,7 +4227,7 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
             inside = lx is not None
 
             if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
-                if runtime.drag is not None:
+                if runtime.drag is not None or runtime.placement_drag is not None:
                     return {"RUNNING_MODAL"}
                 if mode == core.MODE_BROWSE:
                     if runtime.menu is not None:
@@ -3896,6 +4255,36 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
                         _drag_instance_drop(window, event)
                         self._card_press = None
                         self._consumed_press = False
+                        return {"RUNNING_MODAL"}
+                    if runtime.placement_drag is not None:
+                        _placement_mode_drag_update(window, event)
+                        drag = runtime.placement_drag
+                        runtime.placement_drag = None
+                        self._tile_press = None
+                        self._consumed_press = False
+                        part_drag = core.get_part(scene, drag.get("part_id", ""))
+                        if part_drag is not None:
+                            target_index = drag.get("target_index", drag.get("start_index", 0))
+                            if int(target_index) != int(drag.get("start_index", 0)):
+                                _placement_move_mode_to(
+                                    window, part_drag, drag.get("mode_id", ""), target_index,
+                                )
+                        runtime.hover_control = None
+                        runtime.hover_id = None
+                        runtime.tooltip = None
+                        tag_redraw()
+                        return {"RUNNING_MODAL"}
+                    if self._tile_press is not None:
+                        press = self._tile_press
+                        self._tile_press = None
+                        self._consumed_press = False
+                        if inside and runtime.menu is None and mode == core.MODE_EDIT:
+                            part_pressed = core.get_part(scene, press.get("part_id", ""))
+                            if part_pressed is not None:
+                                active = core.active_placement_mode(part_pressed)
+                                if active is None or active.get("id") != press.get("mode_id"):
+                                    _placement_set_mode(window, part_pressed, press.get("mode_id"))
+                        tag_redraw()
                         return {"RUNNING_MODAL"}
                     if self._card_press is not None:
                         press = self._card_press
@@ -3950,6 +4339,21 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
                         self._consumed_press = True
                         return {"RUNNING_MODAL"}
 
+                    if (inside and runtime.menu is None and mode == core.MODE_EDIT
+                            and target is not None and target[0] == "placement_tile"
+                            and part is not None):
+                        index = _placement_mode_index(part, target[1])
+                        if index >= 0:
+                            self._tile_press = {
+                                "part_id": core.part_id(part),
+                                "mode_id": str(target[1]),
+                                "index": index,
+                                "start_x": float(event.mouse_x),
+                                "start_y": float(event.mouse_y),
+                            }
+                            self._consumed_press = True
+                            return {"RUNNING_MODAL"}
+
                     if inside:
                         consumed = False
                         if runtime.menu is not None:
@@ -3984,6 +4388,14 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
                             _open_menu("context", part=target[1], click=(lx, ly))
                         # Consume right clicks to avoid the hidden viewport context menu.
                         return {"RUNNING_MODAL"}
+                    if mode == core.MODE_EDIT and inside:
+                        target = hit_test(lx, ly, window, scene, roles, mode, part)
+                        if target is not None and target[0] == "placement_tile":
+                            _open_menu(
+                                "placement_mode", part=part, click=(lx, ly),
+                                mode_id=target[1],
+                            )
+                            return {"RUNNING_MODAL"}
                     return {"PASS_THROUGH"}
 
                 if event.type == "MIDDLEMOUSE":
@@ -4004,13 +4416,13 @@ class PARTS_WORKBENCH_OT_overlay_modal(bpy.types.Operator):
                     if event.type == "S":
                         if event.value == "PRESS":
                             if mode == core.MODE_EDIT:
-                                toast("正在编辑零件；请先在右侧点击“完成”，再到主体视图操作装配", warn=True)
+                                toast("正在编辑零件；请先在右侧点击“返回”，再到主体视图操作装配", warn=True)
                             else:
                                 toast("主体视图只支持移动和旋转零件；缩放请在零件编辑窗口中修改", warn=True)
                         return {"RUNNING_MODAL"}
                     if mode == core.MODE_EDIT and event.type in {"G", "R"}:
                         if event.value == "PRESS":
-                            toast("正在编辑零件；请先在右侧点击“完成”，再到主体视图移动或旋转装配", warn=True)
+                            toast("正在编辑零件；请先在右侧点击“返回”，再到主体视图移动或旋转装配", warn=True)
                         return {"RUNNING_MODAL"}
                     if mode == core.MODE_BROWSE and event.type in {"G", "R"}:
                         if _selection_has_non_instance(window):
@@ -5203,6 +5615,7 @@ def _after_load_timer(attempt=0):
     runtime.pending_action = None
     _placement_reset_runtime()
     runtime.gpu_textures.clear()
+    runtime.gpu_mode_textures.clear()
     _invalidate_highlight()
     scene = _get_scene(window)
     thumbnails.reset_session()
@@ -5304,6 +5717,7 @@ def uninstall():
     thumbnails.set_change_callback(None)
     thumbnails.shutdown()
     runtime.gpu_textures.clear()
+    runtime.gpu_mode_textures.clear()
     _invalidate_highlight()
     runtime.modal_active = False
     runtime.dialog_open = False

@@ -191,7 +191,7 @@ class PARTS_WORKBENCH_OT_enter_edit(bpy.types.Operator):
 
 class PARTS_WORKBENCH_OT_exit_edit(bpy.types.Operator):
     bl_idname = "parts_workbench.exit_edit"
-    bl_label = "完成编辑"
+    bl_label = "返回零件库"
     bl_description = "结束当前零件的编辑并返回零件库"
 
     def execute(self, context):
